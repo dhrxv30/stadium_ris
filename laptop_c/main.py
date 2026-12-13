@@ -89,6 +89,10 @@ def build_overrides(a):
 
 
 async def amain(args):
+    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
         cfg = load_network_config(args.config, build_overrides(args))
     except ConfigError as e:

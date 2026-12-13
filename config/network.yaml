@@ -1,17 +1,17 @@
 # Shared LAN configuration; RIS/OOB radio behavior remains software-simulated.
 protocol_version: 1
 laptop_a:
-  host: "192.168.1.54"
+  host: "127.0.0.1"
   port: 9001
   bind_host: "0.0.0.0"
 laptop_b:
-  host: "192.168.1.39"
+  host: "127.0.0.1"
   port: 9002
-  bind_host: "0.0.0.0"
+  bind_host: "127.0.0.1"
 laptop_c:
-  host: "192.168.1.42"
+  host: "127.0.0.1"
   port: 9003
-  bind_host: "0.0.0.0"
+  bind_host: "127.0.0.1"
   telemetry_port_a: 9003
   telemetry_port_b: 9003
 max_message_bytes: 1048576

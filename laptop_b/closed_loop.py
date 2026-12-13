@@ -289,6 +289,6 @@ class ClosedLoopEngine:
             post = f"{r.post_sinr_db:.1f}dB" if r.post_sinr_db is not None else "N/A"
             lines.append(
                 f"  {zid}: opt={r.decision} cb={r.selected_codebook} "
-                f"SINR {pre}→{post} ({imp}) [{r.opt_id[:8]}]"
+                f"SINR {pre}->{post} ({imp}) [{r.opt_id[:8]}]"
             )
         return lines if lines else ["  (no optimization results yet)"]

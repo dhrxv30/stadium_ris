@@ -114,6 +114,10 @@ async def publish_telemetry_to_c(ctrl, network, stop):
 
 
 async def amain(args) -> int:
+    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     overrides = {k: getattr(args, k) for k in
                  ("host", "port", "seed", "duration_s", "log_level", "status_interval_s")}
     try:
