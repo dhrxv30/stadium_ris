@@ -38,11 +38,18 @@ import threading
 import argparse
 import logging
 import math
+import uuid
 import numpy as np
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple, Any
 
 logger = logging.getLogger("laptop_a")
+
+
+def generate_run_id(seed: int) -> str:
+    """Create a unique run identifier when none is provided on the CLI."""
+    return f"RUN_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex}_S{seed}"
+
 
 # Ensure current directory is in python path
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1396,7 +1403,7 @@ def main(argv=None):
         "--run-id",
         type=str,
         default=None,
-        help="Run identifier tag for logs and export files (default: timestamp and seed)",
+        help="Run identifier tag for logs and export files (default: generated unique ID)",
     )
     parser.add_argument(
         "--log-level",
@@ -1440,7 +1447,7 @@ def main(argv=None):
     duration = args.duration if args.duration is not None else run_config["duration_s"]
     log_level = args.log_level or run_config["log_level"]
     export_dir = args.export_dir or os.path.join(PROJECT_ROOT, run_config["output_dir"])
-    run_id = args.run_id or f"RUN_{time.strftime('%Y%m%d_%H%M%S')}_S{seed}"
+    run_id = args.run_id or generate_run_id(seed)
     lap_b_ip = args.lap_b_ip or config["network"]["laptop_b"]["host"]
     lap_c_ip = args.lap_c_ip or config["network"]["laptop_c"]["host"]
     lap_c_telemetry_port = (

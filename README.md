@@ -1,4 +1,4 @@
-# Stadium RIS — Laptop A, B and C
+# Stadium RIS â€” Laptop A, B and C
 
 Software simulation of stadium traffic, RIS/OOB control, and a supervisor
 dashboard. Channel, RIS, and OOB radio behavior are simulated; laptop messages
@@ -64,26 +64,28 @@ New-NetFirewallRule -DisplayName "Stadium RIS Laptop C" -Direction Inbound -Prot
 ```
 
 Open a separate PowerShell window on each laptop, activate its `.venv`, and run
-the commands below. Start C first, then B, then A. Use the same unique run ID
-for all three processes so the supervisor groups their telemetry together.
+the commands below. Start C first, then B, then A. Laptop A generates a unique
+run ID automatically; B adopts it from A's first feedback report, and C adopts
+it from the first valid peer telemetry message. You do not need to pass
+`--run-id`.
 
 **Laptop C** (the supervisor; `--dashboard` opens the optional Tkinter GUI):
 
 ```powershell
-python -m laptop_c.main --config config\network.yaml --dashboard --run-id LAN_TEST_001 --duration 0
+python -m laptop_c.main --config config\network.yaml --dashboard --duration 0
 ```
 
 **Laptop B** (listens for A's feedback and control connection):
 
 ```powershell
-python laptop_b\main.py --mode listen --duration 0 --config-dir config --run-id LAN_TEST_001
+python laptop_b\main.py --mode listen --duration 0 --config-dir config
 ```
 
 **Laptop A** (sends feedback to B and telemetry to C using the shared IP
 settings):
 
 ```powershell
-python laptop_a\main.py --mode networked --duration 0 --run-id LAN_TEST_001
+python laptop_a\main.py --mode networked --duration 0
 ```
 
 In networked mode, A sends per-zone feedback to B. B sends scheduling updates
@@ -166,17 +168,17 @@ Keep the remaining settings in the file. Start each command in its own
 PowerShell window, in this order:
 
 ```powershell
-# Window 1 — Laptop C
+# Window 1 â€” Laptop C
 python -m laptop_c.main --config config\network.yaml --dashboard
 ```
 
 ```powershell
-# Window 2 — Laptop B
+# Window 2 â€” Laptop B
 python laptop_b\main.py --mode listen --duration 0 --config-dir config
 ```
 
 ```powershell
-# Window 3 — Laptop A
+# Window 3 â€” Laptop A
 python laptop_a\main.py --mode networked --lap-b-ip 127.0.0.1 --lap-c-ip 127.0.0.1 --duration 0
 ```
 

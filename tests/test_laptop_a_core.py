@@ -6,10 +6,19 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from laptop_a.main import LaptopASystem
+from laptop_a.main import LaptopASystem, generate_run_id
 from laptop_a.device_population import DevicePopulation
 from common.validation import validate_message
 from common.codebook import DEFAULT as CODEBOOK
+
+
+def test_generated_run_ids_are_unique_and_retain_the_seed():
+    first = generate_run_id(42)
+    second = generate_run_id(42)
+
+    assert first.startswith("RUN_")
+    assert first.endswith("_S42")
+    assert first != second
 
 
 def test_shared_full_population_has_5000_senders_and_receivers_per_zone():
