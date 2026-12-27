@@ -1,4 +1,4 @@
-# Stadium RIS â€” Laptop A, B and C
+# Stadium RIS — Laptop A, B and C
 
 Software simulation of stadium traffic, RIS/OOB control, and a supervisor
 dashboard. Channel, RIS, and OOB radio behavior are simulated; laptop messages
@@ -168,17 +168,17 @@ Keep the remaining settings in the file. Start each command in its own
 PowerShell window, in this order:
 
 ```powershell
-# Window 1 â€” Laptop C
+# Window 1 — Laptop C
 python -m laptop_c.main --config config\network.yaml --dashboard
 ```
 
 ```powershell
-# Window 2 â€” Laptop B
+# Window 2 — Laptop B
 python laptop_b\main.py --mode listen --duration 0 --config-dir config
 ```
 
 ```powershell
-# Window 3 â€” Laptop A
+# Window 3 — Laptop A
 python laptop_a\main.py --mode networked --lap-b-ip 127.0.0.1 --lap-c-ip 127.0.0.1 --duration 0
 ```
 
@@ -244,9 +244,6 @@ Adaptive-versus-neutral results are reported as measured, not guaranteed.
 For the control-cycle diagram and an honest implemented/partial/unimplemented
 feature list, see [docs/architecture.md](docs/architecture.md) and
 [docs/implementation-status.md](docs/implementation-status.md).
-For the detailed project walkthrough, protocol specification, wire framing,
-message flows, simulator boundaries, and technical Q&A, see
-[docs/project-protocol-report.md](docs/project-protocol-report.md).
 
 ## Validation
 
