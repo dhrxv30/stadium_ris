@@ -1,5 +1,6 @@
 import os
 import sys
+import pytest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT not in sys.path:
@@ -8,6 +9,7 @@ if ROOT not in sys.path:
 from laptop_a.main import LaptopASystem
 from laptop_a.device_population import DevicePopulation
 from common.validation import validate_message
+from common.codebook import DEFAULT as CODEBOOK
 
 
 def test_shared_full_population_has_5000_senders_and_receivers_per_zone():
@@ -143,11 +145,11 @@ def test_laptop_a_applies_control_updates_once_and_rejects_stale_ris_versions():
                 "cmd_id": "cmd-1",
                 "config_version": 1,
                 "zone_id": "Z2",
-                "codebook_index": 3,
-                "zone_sinr_offset_db": 2.0,
+                "codebook": "CB_2",
+                "codebook_version": CODEBOOK.version,
                 "panels": [{
-                    "panel_id": 7,
-                    "target_zones": [1],
+                    "panel_id": "P8",
+                    "target_zones": ["Z2"],
                     "active": True,
                 }],
             }
@@ -155,11 +157,14 @@ def test_laptop_a_applies_control_updates_once_and_rejects_stale_ris_versions():
             duplicate = system._apply_control_update(update)
             assert applied["status"] == "applied"
             assert duplicate["status"] == "applied"
-            assert system.receiver_model.ris_state[7]["phase"] == 3
-            assert system.receiver_model.zone_sinr_offset[1] == 2.0
+            assert system.receiver_model.ris_state[8]["codebook_index"] == 2
+            assert system.receiver_model.zone_sinr_offset[1] == 0.0
             sinr_after = system.receiver_model.compute_sinr(receiver_id)[0]
-            assert sinr_after - sinr_before == 2.0
+            assert sinr_after - sinr_before == pytest.approx(
+                system.receiver_model.get_ris_gain_for_zone(2)
+            )
             assert system.metrics.snapshot()["oob"]["ris_updates_received"] == 1
+            assert system.metrics.snapshot()["oob"]["ris_updates_applied"] == 1
 
             stale = dict(update, update_id="ris-stale", config_version=1)
             assert system._apply_control_update(stale)["status"] == "rejected"
@@ -256,54 +261,55 @@ def test_laptop_a_applies_multi_panel_ris_update_atomically():
                 "update_id": "ris-zone-1",
                 "config_version": 1,
                 "zone_id": "Z3",
-                "codebook_index": 4,
-                "zone_sinr_offset_db": 0.25,
+                "codebook": "CB_3",
+                "codebook_version": CODEBOOK.version,
                 "panels": [
                     {
-                        "panel_id": 14,
-                        "target_zones": [2],
+                        "panel_id": "P15",
+                        "target_zones": ["Z3"],
                         "active": True,
                     },
                     {
-                        "panel_id": 15,
-                        "target_zones": [2],
+                        "panel_id": "P16",
+                        "target_zones": ["Z3"],
                         "active": True,
                     },
                 ],
             })
 
             assert ack["status"] == "applied"
-            assert system.receiver_model.ris_state[14]["phase"] == 4
-            assert system.receiver_model.ris_state[15]["phase"] == 4
-            assert system._ris_config_versions[14] == 1
+            assert system.receiver_model.ris_state[15]["codebook_index"] == 3
+            assert system.receiver_model.ris_state[16]["codebook_index"] == 3
             assert system._ris_config_versions[15] == 1
-            assert system.receiver_model.zone_sinr_offset[2] == 0.25
+            assert system._ris_config_versions[16] == 1
+            assert system.receiver_model.zone_sinr_offset[2] == 0.0
 
             invalid = system._apply_control_update({
                 "message_type": "RIS_STATE_UPDATE",
                 "update_id": "ris-zone-invalid",
                 "zone_id": "Z3",
-                "codebook_index": 5,
-                "zone_sinr_offset_db": 2.0,
+                "config_version": 2,
+                "codebook": "CB_3",
+                "codebook_version": CODEBOOK.version,
                 "panels": [
                     {
-                        "panel_id": 16,
-                        "config_version": 1,
-                        "target_zones": [2],
+                        "panel_id": "P16",
+                        "config_version": 2,
+                        "target_zones": ["Z3"],
                         "active": True,
                     },
                     {
-                        "panel_id": 17,
+                        "panel_id": "P17",
                         "config_version": 0,
-                        "target_zones": [2],
+                        "target_zones": ["Z3"],
                         "active": True,
                     },
                 ],
             })
             assert invalid["status"] == "rejected"
-            assert system.receiver_model.ris_state[16]["phase"] == 0
-            assert system._ris_config_versions[16] == 0
-            assert system.receiver_model.zone_sinr_offset[2] == 0.25
+            assert system.receiver_model.ris_state[17]["codebook_index"] == 0
+            assert system._ris_config_versions[17] == 0
+            assert system.receiver_model.zone_sinr_offset[2] == 0.0
         finally:
             system.shutdown()
 

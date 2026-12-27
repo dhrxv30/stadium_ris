@@ -57,25 +57,24 @@ class TestSupervisorState(unittest.TestCase):
         # 32 RIS panels catalog
         self.assertEqual(len(sup.panels), 32)
         for i in range(1, 33):
-            pid = f"P{i}"
-            p = sup.panels[pid]
-            self.assertEqual(p.panel_id, pid)
+            p = sup.panels[i]
+            self.assertEqual(p.panel_id, i)
             self.assertEqual(p.current_config, "CB_0")
             self.assertEqual(p.config_version, 0)
             self.assertEqual(p.command_status, "IDLE")
             self.assertEqual(p.health_state, "OK")
 
         # Check zone mapping distribution for panels
-        self.assertEqual(sup.panels["P1"].zone_id, "Z1")
-        self.assertEqual(sup.panels["P7"].zone_id, "Z1")
-        self.assertEqual(sup.panels["P8"].zone_id, "Z2")
-        self.assertEqual(sup.panels["P14"].zone_id, "Z2")
-        self.assertEqual(sup.panels["P15"].zone_id, "Z3")
-        self.assertEqual(sup.panels["P20"].zone_id, "Z3")
-        self.assertEqual(sup.panels["P21"].zone_id, "Z4")
-        self.assertEqual(sup.panels["P26"].zone_id, "Z4")
-        self.assertEqual(sup.panels["P27"].zone_id, "Z5")
-        self.assertEqual(sup.panels["P32"].zone_id, "Z5")
+        self.assertEqual(sup.panels[1].zone_id, "Z1")
+        self.assertEqual(sup.panels[7].zone_id, "Z1")
+        self.assertEqual(sup.panels[8].zone_id, "Z2")
+        self.assertEqual(sup.panels[14].zone_id, "Z2")
+        self.assertEqual(sup.panels[15].zone_id, "Z3")
+        self.assertEqual(sup.panels[20].zone_id, "Z3")
+        self.assertEqual(sup.panels[21].zone_id, "Z4")
+        self.assertEqual(sup.panels[26].zone_id, "Z4")
+        self.assertEqual(sup.panels[27].zone_id, "Z5")
+        self.assertEqual(sup.panels[32].zone_id, "Z5")
 
         # OOB initial state
         self.assertEqual(sup.oob.tx_attempts, 0)
@@ -226,6 +225,9 @@ class TestSupervisorState(unittest.TestCase):
                     "command_status": "APPLIED",
                     "health_state": "OK",
                     "last_update_ts": 1729700010.0,
+                    "gain_db": 6.5,
+                    "last_sinr_db": 17.25,
+                    "last_per": 0.031,
                 }
             ],
             "oob_metrics": {
@@ -255,10 +257,13 @@ class TestSupervisorState(unittest.TestCase):
         self.assertEqual(z3.last_ris_update, "CB_4")
 
         # RIS panel updated
-        p16 = sup.panels["P16"]
+        p16 = sup.panels[16]
         self.assertEqual(p16.current_config, "CB_4")
         self.assertEqual(p16.config_version, 2)
         self.assertEqual(p16.command_status, "APPLIED")
+        self.assertEqual(p16.gain_db, 6.5)
+        self.assertEqual(p16.last_sinr_db, 17.25)
+        self.assertEqual(p16.last_per, 0.031)
 
         # OOB status
         self.assertEqual(sup.oob.unique_commands, 20)

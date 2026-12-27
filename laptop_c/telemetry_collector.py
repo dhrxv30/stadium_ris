@@ -7,9 +7,10 @@ import asyncio
 import collections
 import time
 from common.constants import LAPTOP_A, LAPTOP_B
-from common.framing import read_frame, FramingError
+from common.framing import encode_frame, read_frame, FramingError
 from common.messages import decode_message
 from common.validation import validate_telemetry_message
+from tools.frame_inspector import inspect_tcp_frame
 
 NEVER, CONNECTED, STALE, DISCONNECTED = "NEVER_CONNECTED", "CONNECTED", "STALE", "DISCONNECTED"
 
@@ -140,8 +141,9 @@ class TelemetryCollector:
                     target_peer = LAPTOP_A
 
                 peer = self.peers[target_peer]
-                peer.bytes_rx += len(raw)
-                self.process_raw(target_peer, raw)
+                wire_frame = encode_frame(raw, maxb)
+                peer.bytes_rx += len(wire_frame)
+                self.process_raw(target_peer, raw, wire_frame=wire_frame)
         finally:
             if active_peer:
                 active_peer.connected = False
@@ -152,7 +154,7 @@ class TelemetryCollector:
             self._log("DISCONNECT", disc_name, f"{disc_name} disconnected")
 
     # ---------- message processing (also directly testable) ----------
-    def process_raw(self, expected, raw):
+    def process_raw(self, expected, raw, wire_frame=None):
         peer = self.peers[expected]
         try:
             msg = decode_message(raw)
@@ -160,9 +162,15 @@ class TelemetryCollector:
             peer.rejected_invalid += 1
             self._log("REJECT", expected, f"undecodable message: {e}")
             return False
-        return self.process_message(expected, msg)
+        if wire_frame is None:
+            wire_frame = encode_frame(raw, self.cfg["limits"]["max_message_bytes"])
+        frame_info = inspect_tcp_frame(
+            wire_frame,
+            max_bytes=self.cfg["limits"]["max_message_bytes"],
+        )
+        return self.process_message(expected, msg, wire_info=frame_info)
 
-    def process_message(self, expected, msg):
+    def process_message(self, expected, msg, wire_info=None):
         peer = self.peers[expected]
         ok, err = validate_telemetry_message(msg, self.cfg["max_clock_skew_s"])
         if not ok:
@@ -205,6 +213,8 @@ class TelemetryCollector:
         peer.last_rx = time.monotonic()
         peer.last_rx_wall = time.time()
         peer.latest[msg["msg_type"]] = msg["payload"]
+        if wire_info is not None:
+            msg["_wire_frame"] = wire_info
         self.events.append({"t": peer.last_rx_wall, "kind": msg["msg_type"], "src": expected,
                             "msg_id": msg["message_id"], "seq": seq,
                             "orig_ts": msg["timestamp"], "zone": msg.get("zone_id"),

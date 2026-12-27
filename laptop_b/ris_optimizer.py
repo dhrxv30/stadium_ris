@@ -15,7 +15,6 @@ All SINR/PER values produced here are SIMULATED (channel model outputs).
 """
 
 import logging
-import math
 import random
 import time
 import uuid
@@ -27,6 +26,7 @@ import numpy as np
 from laptop_b.ris_channel import (
     ChannelEvaluator, ChannelModelParams, PanelRegistry, LinkResult,
 )
+from common.codebook import DEFAULT as CODEBOOK
 
 
 # ---------------------------------------------------------------------------
@@ -68,6 +68,7 @@ class OptimizerPolicy:
     """Configuration for the RIS optimizer."""
     # Minimum SINR improvement (dB) required to trigger a config change
     min_sinr_gain_db: float = 0.01
+    per_penalty_weight: float = 5.0
 
     # Cooldown between optimization runs for the same zone (seconds)
     cooldown_s: float = 5.0
@@ -102,6 +103,11 @@ class RISOptimizer:
                  logger: Optional[logging.Logger] = None):
         self.params = channel_params or ChannelModelParams()
         self.policy = policy or OptimizerPolicy()
+        if codebook_size != len(CODEBOOK):
+            raise ValueError(
+                f"codebook_size={codebook_size} does not match shared codebook "
+                f"size {len(CODEBOOK)}"
+            )
         self.codebook_size = codebook_size
         self.evaluator = ChannelEvaluator(self.params, seed=seed)
         self.seed = seed
@@ -144,6 +150,7 @@ class RISOptimizer:
         receiver_positions, shadow_draws = self._evaluation_samples(zone_id, zone_center)
         baseline_link = self._eval_codebook(
             cb_idx=baseline_cb,
+            zone_id=zone_id,
             active_pairs=active_pairs,
             receiver_positions=receiver_positions,
             shadow_draws=shadow_draws,
@@ -155,10 +162,12 @@ class RISOptimizer:
         best_obj = self._objective(baseline_link)
         best_link = baseline_link
         for cb_idx in range(self.codebook_size):
+            CODEBOOK.validate_index(cb_idx)
             if cb_idx == baseline_cb:
                 continue
             link = self._eval_codebook(
                 cb_idx=cb_idx,
+                zone_id=zone_id,
                 active_pairs=active_pairs,
                 receiver_positions=receiver_positions,
                 shadow_draws=shadow_draws,
@@ -240,6 +249,7 @@ class RISOptimizer:
         receiver_positions, shadow_draws = self._evaluation_samples(zone_id, zone_center)
         post_link = self._eval_codebook(
             cb_idx=cb,
+            zone_id=zone_id,
             active_pairs=active_pairs,
             receiver_positions=receiver_positions,
             shadow_draws=shadow_draws,
@@ -267,21 +277,9 @@ class RISOptimizer:
 
     def _objective(self, link: LinkResult) -> float:
         """Objective function: maximise SINR (dB). Penalty for high PER."""
-        return link.sinr_db - 5.0 * link.per   # weighted SINR-PER objective
-
-    def _codebook_steering_angles(self, codebook_index: int, n_panels: int) -> List[float]:
-        """Map codebook index to per-panel steering offsets (radians).
-
-        Codebook index 0 = bore-sight (all zeros).
-        Subsequent indices steer toward the zone's receiver direction in discrete
-        angular steps. The channel model compares each candidate against the
-        receiver angle instead of treating every steering offset as attenuation.
-        """
-        if codebook_index == 0:
-            return [0.0] * n_panels
-        step = (math.pi / 4) / (self.codebook_size - 1)
-        offset = step * codebook_index
-        return [offset] * n_panels
+        return (
+            link.sinr_db - self.policy.per_penalty_weight * link.per
+        )
 
     def _evaluation_samples(self, zone_id: str, zone_center: np.ndarray):
         """Return a repeatable set of receiver positions and shadow draws per zone."""
@@ -301,19 +299,20 @@ class RISOptimizer:
     def _eval_codebook(
         self,
         cb_idx: int,
+        zone_id: str,
         active_pairs,
         receiver_positions: List[np.ndarray],
         shadow_draws: List[float],
         is_nlos: bool,
     ) -> LinkResult:
-        angles = self._codebook_steering_angles(cb_idx, len(active_pairs))
+        codebook_gain_db = CODEBOOK.gain_db(cb_idx, int(zone_id[1:]))
         return self._eval_with_pairs(
             cb_idx,
             active_pairs,
             receiver_positions,
             shadow_draws,
             is_nlos,
-            angles,
+            codebook_gain_db,
         )
 
     def _eval_with_pairs(
@@ -323,7 +322,7 @@ class RISOptimizer:
         receiver_positions,
         shadow_draws,
         is_nlos,
-        angles,
+        codebook_gain_db,
     ) -> LinkResult:
         from copy import copy
         temp_pairs = []
@@ -337,7 +336,7 @@ class RISOptimizer:
                 receiver_pos=receiver_pos,
                 bs_pos=self.bs_pos,
                 active_panels=temp_pairs,
-                codebook_angles=angles,
+                codebook_gain_db=codebook_gain_db,
                 is_nlos=is_nlos,
                 shadow_draw=shadow,
             )

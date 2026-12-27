@@ -23,6 +23,8 @@ import math
 import numpy as np
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
+from common import ids
+from common.codebook import DEFAULT as CODEBOOK
 
 try:
     from device_population import DevicePopulation
@@ -116,7 +118,6 @@ class ReceiverModel:
         self.rng = np.random.default_rng(rng_seed)
 
         # RIS panel state — mutable, updated by Laptop B
-        # panel_id → {"gain_db": float, "target_zones": [int], "phase": int, "active": bool}
         self.ris_state: Dict[int, dict] = {}
         self._init_ris_state()
 
@@ -133,10 +134,12 @@ class ReceiverModel:
         """Initialise RIS state from the population's panel definitions."""
         for panel in self.pop.ris_panels:
             pid = panel["panel_id"]
+            codebook_index = CODEBOOK.coerce_index(panel.get("current_phase", 0))
+            target_zones = list(panel.get("target_zones", []))
             self.ris_state[pid] = {
-                "gain_db": panel.get("gain_db", 0.0),
-                "target_zones": list(panel.get("target_zones", [])),
-                "phase": panel.get("current_phase", 0),
+                "gain_db": self._entry_gain_for_targets(codebook_index, target_zones),
+                "target_zones": target_zones,
+                "codebook_index": codebook_index,
                 "active": panel.get("active", True),
             }
 
@@ -151,34 +154,14 @@ class ReceiverModel:
 
     # ----- RIS state management (integration with Laptop B) -----
 
-    def _phase_to_gain_db(self, phase: int) -> float:
-        """Convert a simulated codebook phase state into a per-panel gain estimate.
-
-        This keeps the A-side channel model responsive to B's codebook decisions,
-        while remaining a software simulation rather than RF calibration.
-        """
-        if phase is None:
-            return 0.0
-        phase = int(phase)
-        if phase <= 3:
-            return 0.0
-        # Keep this contribution deliberately modest so the explicit zone-level
-        # offset remains the primary control signal in the model.
-        max_phase = 7  # default codebook range used by the RIS optimizer
-        normalized = max(0.0, (phase - 3) / max(1, max_phase - 3))
-        return min(self.cfg.ris_max_gain_db * 0.25 * normalized, 3.0)
+    @staticmethod
+    def _entry_gain_for_targets(codebook_index: int, target_zones: List[int]) -> float:
+        gains = [CODEBOOK.gain_db(codebook_index, zone) for zone in target_zones]
+        return max(gains, default=0.0)
 
     def apply_ris_update(self, update: dict) -> bool:
         """
         Apply a RIS state update received from Laptop B.
-
-        Expected format:
-            {
-                "panels": [
-                    {"panel_id": 0, "phase": 5, "gain_db": 8.2, "target_zones": [0,1,4]},
-                    ...
-                ]
-            }
 
         Returns True if update was applied successfully.
         """
@@ -190,14 +173,19 @@ class ReceiverModel:
             pid = p.get("panel_id")
             if pid is None or pid not in self.ris_state:
                 continue
-            if "phase" in p:
-                self.ris_state[pid]["phase"] = p["phase"]
-                if "gain_db" not in p:
-                    self.ris_state[pid]["gain_db"] = self._phase_to_gain_db(p["phase"])
-            if "gain_db" in p:
-                self.ris_state[pid]["gain_db"] = min(p["gain_db"], self.cfg.ris_max_gain_db)
+            if "codebook_index" in p:
+                codebook_index = CODEBOOK.coerce_index(p["codebook_index"])
+                self.ris_state[pid]["codebook_index"] = codebook_index
+                self.ris_state[pid]["gain_db"] = self._entry_gain_for_targets(
+                    codebook_index,
+                    self.ris_state[pid]["target_zones"],
+                )
             if "target_zones" in p:
                 self.ris_state[pid]["target_zones"] = list(p["target_zones"])
+                self.ris_state[pid]["gain_db"] = self._entry_gain_for_targets(
+                    self.ris_state[pid]["codebook_index"],
+                    self.ris_state[pid]["target_zones"],
+                )
             if "active" in p:
                 self.ris_state[pid]["active"] = p["active"]
 
@@ -205,18 +193,14 @@ class ReceiverModel:
 
     def get_ris_gain_for_zone(self, zone_id: int) -> float:
         """
-        Aggregate RIS gain (dB) for a zone from all active panels targeting it.
-        Uses power-sum (not simple dB addition) to model constructive combining.
+        Return the codebook's power-average gain for active panels in a zone.
         """
-        linear_sum = 0.0
-        for pid, state in self.ris_state.items():
-            if state["active"] and zone_id in state["target_zones"]:
-                linear_sum += 10 ** (state["gain_db"] / 10.0)
-
-        if linear_sum <= 0:
-            return 0.0
-        combined_db = 10.0 * math.log10(linear_sum)
-        return min(combined_db, self.cfg.ris_max_gain_db * 1.5)  # cap to avoid unrealistic gain
+        config = {
+            panel_id: state["codebook_index"]
+            for panel_id, state in self.ris_state.items()
+            if state["active"] and zone_id in state["target_zones"]
+        }
+        return CODEBOOK.zone_gain_db(config, zone_id)
 
     # ----- channel computation -----
 
@@ -249,7 +233,7 @@ class ReceiverModel:
         zone_atten = geo.extra_atten_db
 
         # RIS gain for this zone
-        ris_gain = self.get_ris_gain_for_zone(zone)
+        ris_gain = self.get_ris_gain_for_zone(zone + 1)
 
         # Fading
         fading = 0.0
@@ -370,7 +354,7 @@ class ReceiverModel:
             idx = self.pop.get_zone_devices(z)
             sinr_arr = self.pop.sinr_db[idx]
             per_arr = self.pop.per[idx]
-            ris_gain = self.get_ris_gain_for_zone(z)
+            ris_gain = self.get_ris_gain_for_zone(z + 1)
 
             summary[f"Z{z + 1}"] = {
                 "mean_sinr_db": round(float(np.mean(sinr_arr)), 2),
@@ -386,10 +370,12 @@ class ReceiverModel:
         """Return current state of all 32 RIS panels (for Laptop C visualisation)."""
         return [
             {
-                "panel_id": pid,
-                "phase": state["phase"],
+                "panel_id": ids.panel_to_label(pid),
+                "current_config": CODEBOOK.index_to_label(state["codebook_index"]),
                 "gain_db": round(state["gain_db"], 2),
-                "target_zones": state["target_zones"],
+                "target_zones": [
+                    ids.zone_to_label(zone) for zone in state["target_zones"]
+                ],
                 "active": state["active"],
             }
             for pid, state in sorted(self.ris_state.items())

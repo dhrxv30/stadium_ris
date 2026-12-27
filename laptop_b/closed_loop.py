@@ -9,12 +9,15 @@ import logging
 import time
 import numpy as np
 from typing import Optional, List, Dict, Callable, Awaitable
+from common import ids
+from common.codebook import DEFAULT as CODEBOOK
 
 from laptop_b.zone_manager import ZoneManager, CONGESTION_CONGESTED, CONGESTION_SEVERE
 from laptop_b.scheduler import CongestionScheduler, SchedulerDecision
 from laptop_b.ris_channel import PanelRegistry, ChannelModelParams
 from laptop_b.ris_optimizer import RISOptimizer, OptResult, OptimizerPolicy
 from laptop_b.oob_controller import OOBController, OOBChannelParams, OOBCommand
+from laptop_b.ris_policies import RISPPolicyController, PolicyAction
 
 
 # Default stadium geometry (synthetic; configurable via constructor)
@@ -58,7 +61,8 @@ class ClosedLoopEngine:
                  optimize_interval_s: float = 5.0,
                  control_update_sender: Optional[
                      Callable[[dict], Awaitable[bool]]
-                 ] = None):
+                 ] = None,
+                 ris_policy: Optional[RISPPolicyController] = None):
         self.zones = zone_manager
         self.scheduler = scheduler
         self.panels = panel_registry
@@ -68,6 +72,10 @@ class ClosedLoopEngine:
         self.closed_loop_enabled = closed_loop_enabled
         self.optimize_interval_s = optimize_interval_s
         self.control_update_sender = control_update_sender
+        self.ris_policy = ris_policy or RISPPolicyController(
+            seed=optimizer.seed
+        )
+        self.ris_policy.configure_optimizer(optimizer)
 
         self._last_optimize_ts: Dict[str, float] = {}
         self._pending_opt_results: Dict[str, OptResult] = {}  # cmd_id -> OptResult
@@ -143,30 +151,57 @@ class ClosedLoopEngine:
             if not await self.control_update_sender(schedule_update):
                 self.log.warning("Laptop A did not acknowledge scheduling update")
 
-        if not zones_to_act:
-            self.log.debug("Closed-loop iteration: no congested zones")
+        policy_actions = self.ris_policy.plan(
+            self.zones, zones_to_act, self.panels
+        )
+        if not policy_actions:
+            self.log.debug(
+                "Closed-loop policy %s produced no RIS actions",
+                self.ris_policy.name,
+            )
             return
 
-        self.log.info("Closed-loop: congested zones %s; running optimizer", zones_to_act)
+        for policy_action in policy_actions:
+            zone_id = policy_action.zone_id
+            opt_result = None
+            codebook_index = policy_action.codebook_index
+            if policy_action.mode == "OPTIMIZE":
+                zone = self.zones.zones[zone_id]
+                opt_result = self.optimizer.optimize_zone(
+                    zone_id, self.panels, current_sinr_db=zone.mean_sinr_db
+                )
+                if opt_result is None:
+                    self.ris_policy.complete(
+                        policy_action, "SKIPPED_COOLDOWN"
+                    )
+                    continue
+                if opt_result.decision != "APPLY":
+                    self.ris_policy.complete(
+                        policy_action, "NO_CHANGE", opt_result.selected_codebook
+                    )
+                    continue
+                codebook_index = opt_result.selected_codebook
+                if codebook_index is None:
+                    raise RuntimeError(
+                        f"optimizer selected no codebook for {zone_id}"
+                    )
+                policy_action.decision.reason = (
+                    f"{policy_action.reason}; {opt_result.reason}"
+                )
 
-        # Step 6: Optimizer selects RIS codebook
-        for zone_id in zones_to_act:
-            zone = self.zones.zones[zone_id]
-            current_sinr = zone.mean_sinr_db  # SIMULATED value from Laptop A feedback
+            if codebook_index is None:
+                raise RuntimeError(
+                    f"RIS policy {self.ris_policy.name} selected no codebook for {zone_id}"
+                )
 
-            opt_result = self.optimizer.optimize_zone(
-                zone_id, self.panels, current_sinr_db=current_sinr
-            )
-            if opt_result is None or opt_result.decision != "APPLY":
-                continue
-
-            # The optimizer evaluates all panels in the zone, so update them as
-            # one acknowledged group rather than applying its gain to one panel.
             zone_panels = self.panels.by_zone(zone_id)
             if any(panel.health != "OK" for panel in zone_panels):
                 self.log.warning(
                     "Skipping RIS update for %s because a zone panel is unhealthy",
                     zone_id,
+                )
+                self.ris_policy.complete(
+                    policy_action, "PANEL_UNHEALTHY", codebook_index
                 )
                 continue
             if any(
@@ -177,104 +212,133 @@ class ClosedLoopEngine:
                     "Skipping RIS update for %s while a panel command is pending",
                     zone_id,
                 )
+                self.ris_policy.complete(
+                    policy_action, "COMMAND_PENDING", codebook_index
+                )
                 continue
             commands = []
             for panel in zone_panels:
                 cmd = self.oob.issue_command(
                     panel_id=panel.panel_id,
                     zone_id=zone_id,
-                    codebook_index=opt_result.selected_codebook,
+                    codebook_index=codebook_index,
                     config_version=panel.config_version + 1,
-                    reason=opt_result.reason,
-                    opt_id=opt_result.opt_id,
+                    reason=policy_action.decision.reason,
+                    opt_id=opt_result.opt_id if opt_result is not None else None,
                 )
                 if cmd is None:
                     self.log.warning(
                         "RIS update for %s could not reserve every panel command",
                         zone_id,
                     )
-                    return
+                    self.ris_policy.complete(
+                        policy_action,
+                        "COMMAND_RESERVATION_FAILED",
+                        codebook_index,
+                    )
+                    break
                 commands.append(cmd)
 
             if commands:
                 asyncio.create_task(
-                    self._drive_zone_commands(commands, opt_result, zone_id)
+                    self._drive_zone_commands(
+                        commands, policy_action, opt_result, zone_id
+                    )
+                )
+            elif self.ris_policy.pending_count:
+                self.ris_policy.complete(
+                    policy_action, "COMMAND_RESERVATION_FAILED", codebook_index
                 )
 
     async def _drive_zone_commands(
         self,
         commands: List[OOBCommand],
-        opt_result: OptResult,
+        policy_action: PolicyAction,
+        opt_result: Optional[OptResult],
         zone_id: str,
     ):
         """Apply a zone codebook only after all panel and Laptop A acknowledgements."""
-        successes = await asyncio.gather(
-            *(self.oob.transmit_and_await_ack(cmd) for cmd in commands)
-        )
-        if not all(successes):
-            self.log.warning("RIS zone update failed OOB acknowledgement for %s", zone_id)
-            opt_result.improved = False
-            return
-
-        zone_index = int(zone_id[1:]) - 1
-        ris_update = {
-            "message_type": "RIS_STATE_UPDATE",
-            "update_id": f"ris-{commands[0].cmd_id}",
-            "cmd_id": commands[0].cmd_id,
-            "config_version": commands[0].config_version,
-            "zone_id": zone_id,
-            "codebook_index": commands[0].codebook_index,
-            "zone_sinr_offset_db": opt_result.predicted_sinr_gain_db or 0.0,
-            "panels": [
-                {
-                    "panel_id": int(cmd.target_panel_id[1:]) - 1,
-                    "config_version": cmd.config_version,
-                    "phase": cmd.codebook_index,
-                    "gain_db": max(
-                        0.0,
-                        min(
-                            3.0,
-                            max(0.0, float(cmd.codebook_index - 3)) / max(1, self.optimizer.codebook_size - 3) * 3.0,
-                        ),
-                    ),
-                    "target_zones": [zone_index],
-                    "active": True,
-                }
-                for cmd in commands
-            ],
-        }
-        if self.control_update_sender and not await self.control_update_sender(ris_update):
-            self.log.warning(
-                "Laptop A did not apply RIS zone update %s; B state remains unchanged",
-                zone_id,
+        codebook_index = commands[0].codebook_index
+        status = "FAILED"
+        try:
+            successes = await asyncio.gather(
+                *(self.oob.transmit_and_await_ack(cmd) for cmd in commands)
             )
-            opt_result.improved = False
-            return
-
-        for cmd in commands:
-            if not self.panels.apply_config(
-                cmd.target_panel_id, cmd.codebook_index, cmd.cmd_id
-            ):
-                self.log.error(
-                    "Panel %s acknowledged update but could not apply it",
-                    cmd.target_panel_id,
+            if not all(successes):
+                self.log.warning(
+                    "RIS zone update failed OOB acknowledgement for %s", zone_id
                 )
-                opt_result.improved = False
+                if opt_result is not None:
+                    opt_result.improved = False
+                status = "OOB_FAILED"
                 return
 
-        self.log.info(
-            "Zone %s panels updated to codebook=%d (simulated)",
-            zone_id,
-            commands[0].codebook_index,
-        )
-        zone = self.zones.zones.get(zone_id)
-        if zone:
-            zone.last_ris_update = (
-                f"cb={commands[0].codebook_index} "
-                f"panels={len(commands)}"
+            ris_update = {
+                "message_type": "RIS_STATE_UPDATE",
+                "update_id": f"ris-{commands[0].cmd_id}",
+                "cmd_id": commands[0].cmd_id,
+                "config_version": commands[0].config_version,
+                "zone_id": zone_id,
+                "codebook": CODEBOOK.index_to_label(codebook_index),
+                "codebook_version": CODEBOOK.version,
+                "panels": [
+                    {
+                        "panel_id": ids.panel_to_label(cmd.target_panel_id),
+                        "config_version": cmd.config_version,
+                        "target_zones": [zone_id],
+                        "active": True,
+                    }
+                    for cmd in commands
+                ],
+            }
+            if (
+                self.control_update_sender
+                and not await self.control_update_sender(ris_update)
+            ):
+                self.log.warning(
+                    "Laptop A did not apply RIS zone update %s; B state remains unchanged",
+                    zone_id,
+                )
+                if opt_result is not None:
+                    opt_result.improved = False
+                status = "A_REJECTED"
+                return
+
+            for cmd in commands:
+                if not self.panels.apply_config(
+                    cmd.target_panel_id, cmd.codebook_index, cmd.cmd_id
+                ):
+                    self.log.error(
+                        "Panel %s acknowledged update but could not apply it",
+                        cmd.target_panel_id,
+                    )
+                    if opt_result is not None:
+                        opt_result.improved = False
+                    status = "B_APPLY_FAILED"
+                    return
+
+            status = "APPLIED"
+            self.log.info(
+                "Zone %s panels updated to codebook=%s (policy=%s, simulated)",
+                zone_id,
+                CODEBOOK.index_to_label(codebook_index),
+                self.ris_policy.name,
             )
-            zone.last_ris_update_ts = time.time()
-        self.optimizer.evaluate_post_update(zone_id, opt_result, self.panels)
+            zone = self.zones.zones.get(zone_id)
+            if zone:
+                zone.last_ris_update = (
+                    f"cb={CODEBOOK.index_to_label(codebook_index)} "
+                    f"panels={len(commands)} policy={self.ris_policy.name}"
+                )
+                zone.last_ris_update_ts = time.time()
+            if opt_result is not None:
+                self.optimizer.evaluate_post_update(
+                    zone_id, opt_result, self.panels
+                )
+        finally:
+            self.ris_policy.complete(
+                policy_action, status, codebook_index
+            )
 
     def summary_lines(self) -> List[str]:
         """Return recent closed-loop event lines for terminal display."""

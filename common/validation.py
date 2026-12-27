@@ -9,9 +9,12 @@ from common.constants import (LOG_LEVELS, NODES, PROTOCOL_VERSION, ZONE_IDS,
                                MSG_RIS_COMMAND, MSG_RIS_ACK,
                                MSG_TELEMETRY_EVENT, MSG_CONTROLLER_STATE)
 from common.schemas import ENVELOPE_OPTIONAL, ENVELOPE_REQUIRED, PAYLOAD_SCHEMAS
+from common.ids import PANEL_LABEL_PATTERN
+from common.ids import label_to_panel
+from common.codebook import DEFAULT as CODEBOOK
 
 ZONE_RE = re.compile(r"^Z[1-5]$")
-PANEL_RE = re.compile(r"^P(0[1-9]|[12]\d|3[0-2])$")
+PANEL_RE = re.compile(PANEL_LABEL_PATTERN)
 
 
 class ValidationError(ValueError):
@@ -93,13 +96,21 @@ def _semantic_checks(msg_type, p):
         if p.get("traffic_rate_pps") is not None and p["traffic_rate_pps"] < 0:
             raise ValidationError("traffic_rate_pps must be >= 0")
     elif msg_type == MSG_RIS_COMMAND:
-        if p["codebook_index"] < 0:
-            raise ValidationError("codebook_index must be >= 0")
+        try:
+            label_to_panel(p["target_panel_id"])
+            CODEBOOK.coerce_index(p["codebook"])
+            CODEBOOK.check_version(p["codebook_version"])
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
         if p["config_version"] < 0:
             raise ValidationError("config_version must be >= 0")
         if p["expires_ts"] <= p["created_ts"]:
             raise ValidationError("expires_ts must be after created_ts")
     elif msg_type == MSG_RIS_ACK:
+        try:
+            label_to_panel(p["panel_id"])
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
         if p["status"] not in ("ACKED", "REJECTED"):
             raise ValidationError("RIS_ACK status must be ACKED or REJECTED")
     # TELEMETRY_EVENT and CONTROLLER_STATE have flexible payloads; no extra checks here
@@ -193,8 +204,10 @@ def _validate_config(cfg) -> list:
     elif _is_int(pc) and sum(zpc) != pc:
         errs.append(f"ris.zone_panel_counts sums to {sum(zpc)}, expected panel_count={pc}")
     cs = ris.get("codebook_size")
-    if not _is_int(cs) or cs < 1:
-        errs.append("ris.codebook_size must be an integer >= 1")
+    if not _is_int(cs) or cs != len(CODEBOOK):
+        errs.append(
+            f"ris.codebook_size must match the shared codebook size {len(CODEBOOK)}"
+        )
     ic = ris.get("initial_codebook_index")
     if not _is_int(ic) or (_is_int(cs) and not 0 <= ic < cs):
         errs.append("ris.initial_codebook_index must be within 0..codebook_size-1")
@@ -211,7 +224,7 @@ _REQUIRED = {
     "protocol_version": int, "msg_type": str, "message_id": str, "source": str,
     "destination": str, "timestamp": (int, float), "run_id": str, "payload": dict,
 }
-_PANEL_RE = re.compile(r"^P(\d{1,2})$")
+_PANEL_RE = re.compile(PANEL_LABEL_PATTERN)
 
 
 def normalize_message(msg):
@@ -298,7 +311,6 @@ def validate_telemetry_message(msg, max_clock_skew_s=300.0, now=None):
         return False, f"invalid zone_id '{z}'"
     p = msg.get("panel_id")
     if p is not None:
-        m = _PANEL_RE.match(str(p))
-        if not m or not (1 <= int(m.group(1)) <= NUM_PANELS):
+        if not _PANEL_RE.fullmatch(str(p)):
             return False, f"invalid panel_id '{p}'"
     return True, ""

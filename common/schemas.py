@@ -4,6 +4,8 @@ from common.constants import (
     MSG_RIS_COMMAND, MSG_RIS_ACK,
     MSG_TELEMETRY_EVENT, MSG_CONTROLLER_STATE,
 )
+from common import ids
+from common.codebook import DEFAULT as CODEBOOK
 
 # Envelope fields present in every message.
 ENVELOPE_REQUIRED = {
@@ -51,7 +53,8 @@ PAYLOAD_SCHEMAS = {
         "required": {
             "cmd_id": str,
             "target_panel_id": str,
-            "codebook_index": int,
+            "codebook": str,
+            "codebook_version": str,
             "config_version": int,
             "created_ts": float,
             "expires_ts": float,
@@ -141,26 +144,18 @@ def make_default_panel_catalog() -> List[Dict[str, Any]]:
     - Z5: P27 - P32 (6 panels)
     Total = 32 panels.
     """
-    panels = []
-    zone_distribution = [
-        ("Z1", 1, 7),
-        ("Z2", 8, 14),
-        ("Z3", 15, 20),
-        ("Z4", 21, 26),
-        ("Z5", 27, 32),
+    return [
+        {
+            "panel_id": ids.panel_to_label(panel_id),
+            "zone_id": ids.zone_to_label(CODEBOOK.layout.zone_of(panel_id)),
+            "current_config": CODEBOOK.index_to_label(0),
+            "config_version": 0,
+            "last_update_ts": None,
+            "command_status": "IDLE",
+            "health_state": "OK",
+        }
+        for panel_id in ids.all_panels()
     ]
-    for zone, start_idx, end_idx in zone_distribution:
-        for idx in range(start_idx, end_idx + 1):
-            panels.append({
-                "panel_id": f"P{idx}",
-                "zone_id": zone,
-                "current_config": "CB_0",  # default baseline codebook configuration
-                "config_version": 0,
-                "last_update_ts": None,
-                "command_status": "IDLE",
-                "health_state": "OK",
-            })
-    return panels
 
 
 def validate_telemetry_a_payload(payload: dict) -> Tuple[bool, str]:

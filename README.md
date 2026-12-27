@@ -53,8 +53,9 @@ and, when its optimizer selects a change, RIS updates back to A; A validates,
 applies, and acknowledges them. These are software-simulated channel/control
 effects carried over TCP; no physical radio or RIS hardware is involved.
 
-Press **Ctrl+C** in each window to stop. Laptop A and B also read run settings
-from the shared config, so `--duration 0` keeps them running until interrupted.
+Press **Ctrl+C** in each window to stop. Laptop A and B read their default run
+duration from `config\network.yaml`; the default `duration_s: 0` keeps them
+running until interrupted. Pass `--duration N` when you want a bounded run.
 Laptop C's graphical dashboard shows run-wide packet loss and a 10-second
 rolling loss rate; the rolling rate is N/A until there are outcomes in its
 window and can rise or fall as new outcomes arrive.
@@ -91,8 +92,9 @@ not run the real A-to-B control loop.
 python -m laptop_c.main --mock --dashboard --duration 30
 ```
 
-Omit `--duration 30` to leave it running until Ctrl+C. Add `--visualize` if you
-also want Laptop C to save a 3D stadium snapshot on exit.
+Omit `--duration 30` or pass `--duration 0` to leave it running until Ctrl+C.
+Add `--visualize` if you also want Laptop C to save a 3D stadium snapshot on
+exit.
 
 ### Full A/B/C software stack on one laptop
 
@@ -164,6 +166,35 @@ The optimizer evaluates repeatable receiver samples over the same synthetic
 zone geometry used by Laptop A. Zone updates are applied to every panel in the
 zone only after all simulated panel acknowledgements and A's application ACK.
 
+### Seven RIS policy comparison
+
+Laptop B supports runtime selection with `--ris-policy` or
+`config\ris.yaml`'s `operating_policy`. The policies are `neutral`,
+`static_focus`, `seeded_random`, `cyclic_codebook`, `sinr_greedy`,
+`congestion_priority`, and `hysteretic_adaptive`.
+
+- `neutral` leaves every panel at `CB_0`.
+- `static_focus` sets each zone to its matching focus entry once.
+- `seeded_random` assigns a reproducible, non-neutral entry per zone once.
+- `cyclic_codebook` rotates through active entries for congested zones.
+- `sinr_greedy` selects the best modeled SINR candidate without a gain threshold
+  or cooldown.
+- `congestion_priority` optimizes only the most severe, fullest zone each cycle.
+- `hysteretic_adaptive` uses the configured SINR/PER objective, minimum gain,
+  and cooldown.
+
+Run the paired five-seed-or-more policy suite with:
+
+```powershell
+python scripts\evaluate_ris_policies.py --seed-count 5 --output-dir results\ris_policies
+```
+
+It exports per-run and summary CSVs plus policy-decision and OOB-command logs.
+The evaluation uses synthetic severe-Z3 feedback and actual Laptop A simulator
+packet outcomes; it is not observed congestion or RF data. Inject simulated
+OOB loss with `--oob-loss-probability` (0 through 1) to exercise failures.
+Adaptive-versus-neutral results are reported as measured, not guaranteed.
+
 For the control-cycle diagram and an honest implemented/partial/unimplemented
 feature list, see [docs/architecture.md](docs/architecture.md) and
 [docs/implementation-status.md](docs/implementation-status.md).
@@ -173,6 +204,85 @@ feature list, see [docs/architecture.md](docs/architecture.md) and
 ```powershell
 python -m pytest -q
 ```
+
+Run independent analytical checks of the RIS codebook and both channel paths:
+
+```powershell
+python -m validation.expected_vs_actual
+```
+
+This writes a CSV, Markdown report, and headless PNG under
+`validation\results`. The supplied CAAF camera-ready DOCX is identified and its equations, quantizer
+ranges, and reported values are mapped explicitly. Validation targets this
+project's canonical codebook and channel calculations; published results from
+different models are cited as context, not treated as expected simulator
+outputs.
+The supporting RIS literature supplied for context is catalogued in
+`validation\results\references.md` after running this command.
+The checked-in literature overview is [docs/paper-references.md](docs/paper-references.md).
+
+Inspect captured length-prefixed TCP frames with:
+
+```powershell
+python -m tools.frame_inspector --input capture.bin
+```
+
+Laptop C's optional dashboard includes a Packet Inspector panel for the latest
+validated peer frame. The transport distinction and illustrative binary PDU
+layout are documented in [docs/packet-inspector.md](docs/packet-inspector.md).
+
+The authoritative metric formulas, units, reporting field aliases, and
+implementation references are catalogued in
+[docs/metrics.md](docs/metrics.md). Regenerate it after definition changes with:
+
+```powershell
+python -m metrics.metric_definitions --write docs\metrics.md
+```
+
+Laptop C's native dashboard also provides a live 32-panel catwalk ring,
+selectable panel details, extra PER/latency/goodput/OOB trend charts, and a
+metric-reference tab. For a PNG without opening a GUI:
+
+```powershell
+python -m laptop_c.main --mock --duration 6 --headless-dashboard results\dashboard.png
+```
+
+Mock mode is synthetic test data and is labeled as such in the dashboard.
+Omit `--mock` to render the final view from connected peers.
+
+## Verified loopback evidence
+
+A synchronized one-laptop A/B/C run can export a common run ID and receive
+actual A and B telemetry on Laptop C:
+
+```powershell
+python -m laptop_c.main --config config\network.yaml --run-id RUN_LOOPBACK_20261214_S42 --duration 20
+python laptop_b\main.py --mode listen --duration 15 --config-dir config --lap-c-ip 127.0.0.1 --run-id RUN_LOOPBACK_20261214_S42
+python laptop_a\main.py --mode networked --lap-b-ip 127.0.0.1 --lap-c-ip 127.0.0.1 --run-id RUN_LOOPBACK_20261214_S42 --duration 12 --packet-budget 3000 --no-dashboard
+```
+
+The successful loopback acceptance run used run ID
+`RUN_LOOPBACK_20261214_S42`. Laptop C exported run health and telemetry under
+`results\RUN_LOOPBACK_20261214_S42`, while Laptop A exported its 50,000-device
+packet accounting under `results\RUN_LOOPBACK_20261214_S42_summary.csv`.
+This verifies the local TCP loopback; it is not a separate-laptop LAN or RF
+hardware acceptance test.
+
+## Reproducible report figures and PowerPoint
+
+After generating the paired policy CSVs with `scripts\evaluate_ris_policies.py`,
+create three figures and a five-slide report from those actual run rows:
+
+```powershell
+python -m reporting.make_ppt --input results\ris_policies\policy_runs.csv --output-dir results\reporting
+```
+
+The command fails on missing, incomplete, unpaired, or invalid results; it does
+not synthesize report data. It writes the PowerPoint and its PDR, goodput, and
+paired-delta PNG figures. All charts and slides identify the simulation scope;
+these results are not measured RF performance. To generate only the figures,
+run `python -m reporting.make_figures` with the same `--input` and
+`--output-dir` options.
 
 Use `--help` on each entry point for additional options. Laptop C writes CSV
 reports under `results` as well.

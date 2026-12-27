@@ -13,6 +13,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from common.constants import NUM_PANELS, ZONE_IDS
+from common.ids import IdError, panel_to_label
 from laptop_c.supervisor import Supervisor, fmt_val
 
 
@@ -155,7 +156,10 @@ class TerminalView:
         )
         if reconfigured and self.verbosity in ("normal", "debug"):
             sample = reconfigured[:6]
-            rec_strs = [f"{p.panel_id}({p.zone_id}:{p.current_config}:v{p.config_version})" for p in sample]
+            rec_strs = [
+                f"{panel_to_label(p.panel_id)}({p.zone_id}:{p.current_config}:v{p.config_version})"
+                for p in sample
+            ]
             buf.write("  Active: " + ", ".join(rec_strs) + ("..." if len(reconfigured) > 6 else "") + "\n")
 
         # Latest Decisions
@@ -223,7 +227,10 @@ class TerminalView:
 
     def inspect_panel(self, panel_id: str) -> str:
         """Return detailed diagnostic string for a single RIS panel."""
-        p = self.sup.get_panel(panel_id)
+        try:
+            p = self.sup.get_panel(panel_id)
+        except IdError:
+            p = None
         if not p:
             return f"Error: Panel '{panel_id}' not found. Range: P1 to P{NUM_PANELS}"
         out = [

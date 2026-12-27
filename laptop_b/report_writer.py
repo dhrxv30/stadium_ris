@@ -16,12 +16,15 @@ import os
 import time
 from pathlib import Path
 from typing import List, Optional, TYPE_CHECKING
+from common import ids
+from common.codebook import DEFAULT as CODEBOOK
 
 if TYPE_CHECKING:
     from laptop_b.zone_manager import ZoneManager
     from laptop_b.ris_channel import PanelRegistry
     from laptop_b.oob_controller import OOBController
     from laptop_b.scheduler import CongestionScheduler
+    from laptop_b.ris_policies import RISPPolicyController
 
 
 # ---------------------------------------------------------------------------
@@ -51,19 +54,23 @@ class ReportWriter:
     """Writes Laptop B CSV reports to run_dir/."""
 
     OOB_HEADERS = [
-        "ts", "cmd_id", "panel_id", "zone_id", "codebook_index",
+        "ts", "cmd_id", "panel_id", "zone_id", "codebook",
         "config_version", "status", "retry_count", "ack_id",
         "created_ts", "sent_ts", "acked_ts", "failed_ts",
         "opt_id", "reason", "last_error",
     ]
     PANEL_HEADERS = [
-        "ts", "panel_id", "zone_id", "codebook_index", "config_version",
+        "ts", "panel_id", "zone_id", "codebook", "config_version",
         "command_status", "last_command_id", "health",
         "last_sinr_db", "last_per",
     ]
     DECISION_HEADERS = [
         "ts", "zone_id", "scheduler_type", "action", "token_weight",
         "congestion_state", "queue_ratio", "pdr", "mean_sinr_db", "reason",
+    ]
+    RIS_POLICY_HEADERS = [
+        "ts", "policy", "seed", "zone_id", "action", "selected_codebook",
+        "status", "reason",
     ]
     ZONE_HISTORY_HEADERS = [
         "ts", "zone_id", "seq", "queue_occupancy", "queue_capacity",
@@ -75,7 +82,7 @@ class ReportWriter:
         "rejected_duplicate", "rejected_stale", "malformed",
         "oob_tx_attempts", "oob_acked", "oob_failed", "oob_retries",
         "opt_no_change", "opt_apply", "total_zones", "total_panels",
-        "scheduler_type", "notes",
+        "scheduler_type", "ris_policy", "notes",
     ]
 
     def __init__(self, run_dir: Path, run_id: str):
@@ -94,9 +101,9 @@ class ReportWriter:
                 w.writerow({
                     "ts": _na(cmd.created_ts, "%.3f"),
                     "cmd_id": cmd.cmd_id,
-                    "panel_id": cmd.target_panel_id,
+                    "panel_id": ids.panel_to_label(cmd.target_panel_id),
                     "zone_id": cmd.zone_id,
-                    "codebook_index": cmd.codebook_index,
+                    "codebook": CODEBOOK.index_to_label(cmd.codebook_index),
                     "config_version": cmd.config_version,
                     "status": cmd.status.value,
                     "retry_count": cmd.retry_count,
@@ -121,9 +128,12 @@ class ReportWriter:
             for pid, p in panel_registry.panels.items():
                 w.writerow({
                     "ts": f"{now:.3f}",
-                    "panel_id": pid,
+                    "panel_id": ids.panel_to_label(pid),
                     "zone_id": p.zone_id,
-                    "codebook_index": _na(p.codebook_index),
+                    "codebook": (
+                        CODEBOOK.index_to_label(p.codebook_index)
+                        if p.codebook_index is not None else ""
+                    ),
                     "config_version": p.config_version,
                     "command_status": p.command_status,
                     "last_command_id": p.last_command_id or "",
@@ -151,6 +161,26 @@ class ReportWriter:
                     "pdr": _na(dec.pdr, "%.4f"),
                     "mean_sinr_db": _na(dec.mean_sinr_db, "%.2f"),
                     "reason": dec.reason,
+                })
+
+    def write_ris_policy_decisions(self, ris_policy: "RISPPolicyController"):
+        path = self.run_dir / "ris_policy_decisions.csv"
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=self.RIS_POLICY_HEADERS)
+            w.writeheader()
+            for decision in ris_policy.decision_history:
+                w.writerow({
+                    "ts": f"{decision.timestamp:.3f}",
+                    "policy": decision.policy,
+                    "seed": decision.seed,
+                    "zone_id": decision.zone_id,
+                    "action": decision.action,
+                    "selected_codebook": (
+                        CODEBOOK.index_to_label(decision.selected_codebook)
+                        if decision.selected_codebook is not None else ""
+                    ),
+                    "status": decision.status,
+                    "reason": decision.reason,
                 })
 
     # ---------- Zone history ----------
@@ -185,7 +215,8 @@ class ReportWriter:
                           panel_registry: "PanelRegistry",
                           oob_controller: "OOBController",
                           scheduler_type: str,
-                          optimizer_history: list):
+                          optimizer_history: list,
+                          ris_policy_name: str):
         path = self.run_dir / "run_summary.csv"
         opt_apply = sum(1 for r in optimizer_history if r.decision == "APPLY")
         opt_no_change = sum(1 for r in optimizer_history if r.decision == "NO_CHANGE")
@@ -209,18 +240,22 @@ class ReportWriter:
                 "total_zones": len(zone_manager.zones),
                 "total_panels": panel_registry.total,
                 "scheduler_type": scheduler_type,
+                "ris_policy": ris_policy_name,
                 "notes": ("All RIS/channel values are SIMULATED. "
                           "OOB link is software simulation, not physical Sub-GHz radio."),
             })
 
     def write_all(self, elapsed_s, ctrl_stats, zone_manager,
-                  panel_registry, oob_controller, scheduler, optimizer):
+                  panel_registry, oob_controller, scheduler, optimizer,
+                  ris_policy):
         """Write all CSV reports at once (e.g. at shutdown)."""
         self.write_oob_events(oob_controller)
         self.write_panel_states(panel_registry)
         self.write_decisions(scheduler)
+        self.write_ris_policy_decisions(ris_policy)
         self.write_zone_history(zone_manager)
         self.write_run_summary(
             elapsed_s, ctrl_stats, zone_manager, panel_registry,
             oob_controller, scheduler.NAME, optimizer.history,
+            ris_policy.name,
         )

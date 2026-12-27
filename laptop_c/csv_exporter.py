@@ -14,6 +14,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from common.constants import NUM_PANELS, ZONE_IDS
+from common.ids import panel_to_label
 from laptop_c.supervisor import Supervisor
 
 
@@ -309,7 +310,7 @@ class CsvExporter:
                 now_iso,
                 round(now_ts, 3),
                 self.run_id,
-                p.panel_id,
+                panel_to_label(p.panel_id),
                 p.zone_id,
                 p.current_config,
                 p.config_version,

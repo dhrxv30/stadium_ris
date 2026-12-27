@@ -123,6 +123,28 @@ class TestSupervisorTick(unittest.TestCase):
         self.assertIsNotNone(v)
         self.assertAlmostEqual(v, 92.5, places=1)
 
+    def test_tick_records_additional_dashboard_series_without_fabrication(self):
+        sup = self._fresh()
+        sup.process_telemetry_a(
+            {
+                "zones": {
+                    "Z1": {"estimated_per": 0.125, "sinr_db": 12.0}
+                },
+                "metrics": {
+                    "mean_latency_ms": 14.5,
+                    "throughput_bps": 8000,
+                },
+            },
+            ts=time.time(),
+        )
+        sup._last_tick_mono = 0.0
+        sup.tick(min_interval_s=0.0)
+        history = sup.get_view()["history"]
+        self.assertEqual(history["per"]["Z1"][-1][1], 0.125)
+        self.assertEqual(history["mean_latency_ms"][-1][1], 14.5)
+        self.assertEqual(history["throughput_bps"][-1][1], 8000.0)
+        self.assertIsNone(history["per"]["Z2"][-1][1])
+
     def test_tick_records_oob_none_when_no_commands(self):
         sup = self._fresh()
         sup._last_tick_mono = 0.0
@@ -167,7 +189,10 @@ class TestSupervisorGetView(unittest.TestCase):
     def test_get_view_history_zone_keys(self):
         sup = self._fresh()
         hist = sup.get_view()["history"]
-        for key in ("pdr", "rolling_plr", "queue_pct", "sinr", "oob_ack_ratio"):
+        for key in (
+            "pdr", "rolling_plr", "queue_pct", "sinr", "per",
+            "mean_latency_ms", "throughput_bps", "oob_ack_ratio",
+        ):
             self.assertIn(key, hist)
         for zid in ZONE_IDS:
             self.assertIn(zid, hist["queue_pct"])

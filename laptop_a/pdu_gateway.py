@@ -31,10 +31,7 @@ from enum import Enum
 from collections import deque, defaultdict
 from typing import Dict, List, Optional, Tuple
 
-try:
-    from metrics import MetricsRegistry
-except ImportError:
-    from laptop_a.metrics import MetricsRegistry
+from laptop_a.metrics import MetricsRegistry
 
 
 # ---------------------------------------------------------------------------

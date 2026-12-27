@@ -20,6 +20,7 @@ def test_config_loads_and_overrides():
     cfg = load_config(CFG_DIR, {"port": 12345, "seed": 7})
     assert cfg["network"]["laptop_b"]["port"] == 12345
     assert cfg["network"]["run"]["seed"] == 7
+    assert cfg["network"]["run"]["duration_s"] == 0
 
 
 def test_invalid_config_reports_clear_errors():

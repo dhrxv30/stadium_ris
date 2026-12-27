@@ -53,6 +53,8 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from common.constants import MSG_FEEDBACK_REPORT, MSG_TELEMETRY_A, PROTOCOL_VERSION
+from common import ids
+from common.codebook import DEFAULT as CODEBOOK
 from common.telemetry_messages import make_message as make_telemetry_message
 from common.validation import ConfigError, load_config
 
@@ -61,7 +63,7 @@ from traffic_generator import TrafficGenerator, TrafficProfile, ProfileType, PRE
 from pdu_gateway import PDUGateway, DropPolicy, SchedulePolicy
 from receiver_model import ReceiverModel, ChannelConfig, DeliveryResult
 from receiver_feedback import ReceiverFeedback
-from metrics import MetricsRegistry
+from laptop_a.metrics import MetricsRegistry
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +218,8 @@ class LaptopASystem:
             "run_id": run_id,
             "mode": mode,
             "seed": random_seed,
+            "codebook_version": CODEBOOK.version,
+            "codebook_fingerprint": CODEBOOK.fingerprint,
             "logical_devices": total_devices,
             "zones": num_zones,
             "senders": sum(len(self.population.get_sources(z)) for z in range(num_zones)),
@@ -561,12 +565,19 @@ class LaptopASystem:
             # Immediately send initial stadium geometry & RIS setup
             init_msg = {
                 "message_type": "LAPTOP_A_INIT",
+                "protocol_version": PROTOCOL_VERSION,
+                "source": "A",
+                "destination": "C",
+                "message_id": f"{self.run_id}-init",
+                "run_id": self.run_id,
                 "timestamp": time.time(),
+                "codebook_version": CODEBOOK.version,
+                "codebook_fingerprint": CODEBOOK.fingerprint,
                 "total_devices": self.total_devices,
                 "num_zones": self.num_zones,
                 "zones": [
                     {
-                        "zone_id": z.zone_id,
+                        "zone_id": ids.zone_to_label(z.zone_id + 1),
                         "name": z.name,
                         "center": [z.center_x, z.center_y, z.center_z],
                         "radius": z.radius,
@@ -574,7 +585,26 @@ class LaptopASystem:
                     for z in self.population.zones
                 ],
                 "bts_position": list(self.population.bts_position),
-                "ris_panels": self.population.ris_panels,
+                "ris_panels": [
+                    {
+                        **panel,
+                        "panel_id": ids.panel_to_label(panel["panel_id"]),
+                        "zone_id": ids.zone_to_label(
+                            self.receiver_model.ris_state[
+                                panel["panel_id"]
+                            ]["target_zones"][0]
+                        ),
+                        "current_config": CODEBOOK.index_to_label(0),
+                        "config_version": 0,
+                        "command_status": "IDLE",
+                        "health_state": "OK",
+                        "target_zones": [
+                            ids.zone_to_label(zone)
+                            for zone in panel["target_zones"]
+                        ],
+                    }
+                    for panel in self.population.ris_panels
+                ],
             }
             send_framed_json(client, init_msg)
         except (BlockingIOError, socket.error):
@@ -751,6 +781,7 @@ class LaptopASystem:
             "message_type": ack_type,
             "update_id": update_id,
             "cmd_id": msg.get("cmd_id"),
+            "codebook_version": CODEBOOK.version,
             "status": "rejected",
             "timestamp": time.time(),
         }
@@ -762,6 +793,8 @@ class LaptopASystem:
             if previous_type == mtype:
                 ack["status"] = "applied"
                 ack["reason"] = "duplicate update already applied"
+                if mtype == "RIS_STATE_UPDATE":
+                    ack["codebook"] = msg.get("codebook")
             else:
                 ack["reason"] = "update_id was already used for a different message type"
             return ack
@@ -769,37 +802,28 @@ class LaptopASystem:
         try:
             if mtype == "RIS_STATE_UPDATE":
                 zone_id = msg.get("zone_id")
-                if (
-                    not isinstance(zone_id, str)
-                    or not zone_id.startswith("Z")
-                    or not zone_id[1:].isdigit()
-                ):
-                    raise ValueError("invalid zone_id")
-                zone_index = int(zone_id[1:]) - 1
-                if not 0 <= zone_index < self.num_zones:
+                zone_number = ids.label_to_zone(zone_id)
+                if zone_number > self.num_zones:
                     raise ValueError("zone_id is out of range")
                 panel_updates = msg.get("panels")
                 if not isinstance(panel_updates, list) or not panel_updates:
                     raise ValueError("RIS update must contain at least one panel")
-                codebook_index = msg.get("codebook_index")
-                if (
-                    isinstance(codebook_index, bool)
-                    or not isinstance(codebook_index, int)
-                    or codebook_index < 0
-                ):
-                    raise ValueError("invalid codebook_index")
+                CODEBOOK.check_version(msg.get("codebook_version"))
+                codebook_index = CODEBOOK.coerce_index(msg.get("codebook"))
                 validated_panels = []
                 panel_ids = set()
+                normalized_panels = []
                 for panel_update in panel_updates:
                     if not isinstance(panel_update, dict):
                         raise ValueError("panel update must be an object")
-                    panel_id = panel_update.get("panel_id")
-                    if (
-                        isinstance(panel_id, bool)
-                        or not isinstance(panel_id, int)
-                        or panel_id not in self.receiver_model.ris_state
-                    ):
+                    panel_label = panel_update.get("panel_id")
+                    panel_id = ids.label_to_panel(panel_label)
+                    if panel_id not in self.receiver_model.ris_state:
                         raise ValueError("unknown RIS panel")
+                    if zone_number not in self.receiver_model.ris_state[
+                        panel_id
+                    ]["target_zones"]:
+                        raise ValueError("RIS panel does not serve the commanded zone")
                     if panel_id in panel_ids:
                         raise ValueError("RIS update contains a duplicate panel")
                     panel_ids.add(panel_id)
@@ -812,33 +836,28 @@ class LaptopASystem:
                         or config_version != self._ris_config_versions[panel_id] + 1
                     ):
                         raise ValueError("stale or out-of-order RIS configuration version")
-                    if panel_update.get("target_zones") != [zone_index]:
+                    if panel_update.get("target_zones") != [zone_id]:
                         raise ValueError("RIS panel must target the commanded zone")
                     if not isinstance(panel_update.get("active"), bool):
                         raise ValueError("panel active state must be boolean")
-                    if "gain_db" in panel_update:
-                        raw_gain = panel_update["gain_db"]
-                        if (
-                            isinstance(raw_gain, bool)
-                            or not isinstance(raw_gain, (int, float))
-                            or not math.isfinite(raw_gain)
-                        ):
-                            raise ValueError("RIS gain_db must be finite numeric")
                     validated_panels.append((panel_id, config_version))
-                raw_sinr_offset = msg.get("zone_sinr_offset_db", 0.0)
-                if isinstance(raw_sinr_offset, bool):
-                    raise ValueError("zone_sinr_offset_db must be numeric")
-                sinr_offset = float(raw_sinr_offset)
-                if not math.isfinite(sinr_offset) or abs(sinr_offset) > 30.0:
-                    raise ValueError("zone_sinr_offset_db must be finite and within +/-30 dB")
-                for panel_update in panel_updates:
-                    panel_update["phase"] = codebook_index
-                if not self.receiver_model.apply_ris_update(msg):
+                    normalized_panels.append({
+                        "panel_id": panel_id,
+                        "config_version": config_version,
+                        "codebook_index": codebook_index,
+                        "target_zones": [zone_number],
+                        "active": panel_update["active"],
+                    })
+                if not self.receiver_model.apply_ris_update(
+                    {"panels": normalized_panels}
+                ):
                     raise ValueError("RIS update contained no applicable panels")
-                self.receiver_model.set_zone_sinr_offset(zone_index, sinr_offset)
                 for panel_id, config_version in validated_panels:
                     self._ris_config_versions[panel_id] = config_version
                 self.metrics.increment("ris_updates_received")
+                self.metrics.increment("ris_updates_applied")
+                self.metrics.increment("control_updates_applied")
+                ack["codebook"] = CODEBOOK.index_to_label(codebook_index)
 
             elif mtype == "SCHEDULING_UPDATE":
                 weights = msg.get("zone_weights")

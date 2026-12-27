@@ -4,13 +4,14 @@ A panel is a controller-managed passive surface, not a transmitter and not a rou
 """
 from dataclasses import dataclass
 from typing import Optional
+from common import ids
 
 PENDING_STATES = {"PENDING", "SENT", "RETRYING"}
 
 
 @dataclass
 class PanelState:
-    panel_id: str
+    panel_id: int
     zone_id: str
     codebook_index: Optional[int]
     config_version: int = 0
@@ -30,7 +31,7 @@ class PanelRegistry:
         for zone_id, count in zip(zone_ids, zone_panel_counts):
             for _ in range(count):
                 n += 1
-                panels.append(PanelState(f"P{n:02d}", zone_id, initial_codebook_index))
+                panels.append(PanelState(ids.coerce_panel(n), zone_id, initial_codebook_index))
         return cls(panels)
 
     def by_zone(self, zone_id):

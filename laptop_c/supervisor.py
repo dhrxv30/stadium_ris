@@ -31,11 +31,13 @@ from common.constants import (
     MSG_EVENT,
     MSG_TELEMETRY_A,
     MSG_TELEMETRY_B,
+    MSG_LAPTOP_A_INIT,
     NUM_PANELS,
     NUM_ZONES,
     ZONE_IDS,
 )
 from common.schemas import make_default_device_population, make_default_panel_catalog
+from common import ids
 
 
 def safe_float(v: Any, default: Optional[float] = None) -> Optional[float]:
@@ -263,7 +265,7 @@ class PanelState:
 
     def __init__(
         self,
-        panel_id: str,
+        panel_id: int,
         zone_id: str,
         current_config: str = "CB_0",
         config_version: int = 0,
@@ -276,6 +278,9 @@ class PanelState:
         self.last_update_ts: Optional[float] = None
         self.command_status = "IDLE"  # IDLE, PENDING, APPLIED, FAILED
         self.health_state = health_state  # OK, DEGRADED, OFFLINE
+        self.gain_db: Optional[float] = None
+        self.last_sinr_db: Optional[float] = None
+        self.last_per: Optional[float] = None
 
     def update(self, data: dict, ts: float):
         if "current_config" in data and data["current_config"] is not None:
@@ -288,17 +293,23 @@ class PanelState:
             self.health_state = str(data["health_state"])
         if "zone_id" in data and data["zone_id"] is not None:
             self.zone_id = str(data["zone_id"])
+        for field in ("gain_db", "last_sinr_db", "last_per"):
+            if field in data and data[field] is not None:
+                setattr(self, field, safe_float(data[field]))
         self.last_update_ts = safe_float(data.get("last_update_ts"), ts)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "panel_id": self.panel_id,
+            "panel_id": ids.panel_to_label(self.panel_id),
             "zone_id": self.zone_id,
             "current_config": self.current_config,
             "config_version": self.config_version,
             "last_update_ts": self.last_update_ts,
             "command_status": self.command_status,
             "health_state": self.health_state,
+            "gain_db": self.gain_db,
+            "last_sinr_db": self.last_sinr_db,
+            "last_per": self.last_per,
         }
 
 
@@ -404,6 +415,8 @@ class Supervisor:
     def __init__(self, run_id: Optional[str] = None, random_seed: Optional[Union[int, str]] = None):
         self.run_id = run_id
         self.random_seed = random_seed
+        self.codebook_version: Optional[str] = None
+        self.codebook_fingerprint: Optional[str] = None
         self.start_wall_time = time.time()
         self.start_mono_time = time.monotonic()
 
@@ -424,9 +437,9 @@ class Supervisor:
             self.zones[zid] = ZoneState(zid, senders=zinfo["senders"], receivers=zinfo["receivers"])
 
         # 32 Virtual passive RIS panels
-        self.panels: Dict[str, PanelState] = {}
+        self.panels: Dict[int, PanelState] = {}
         for pdata in make_default_panel_catalog():
-            pid = pdata["panel_id"]
+            pid = ids.label_to_panel(pdata["panel_id"])
             self.panels[pid] = PanelState(
                 panel_id=pid,
                 zone_id=pdata["zone_id"],
@@ -465,6 +478,7 @@ class Supervisor:
         # Recent decisions & events buffers (bounded)
         self.recent_decisions = collections.deque(maxlen=100)
         self.recent_events = collections.deque(maxlen=500)
+        self.packet_inspector = None
 
         # D1: History buffers — sampled ~1/s by tick()
         self._history_pdr: HistoryBuffer = HistoryBuffer(self.HISTORY_MAXLEN)
@@ -477,6 +491,11 @@ class Supervisor:
         self._history_sinr: Dict[str, HistoryBuffer] = {
             zid: HistoryBuffer(self.HISTORY_MAXLEN) for zid in self.zones
         }
+        self._history_per: Dict[str, HistoryBuffer] = {
+            zid: HistoryBuffer(self.HISTORY_MAXLEN) for zid in self.zones
+        }
+        self._history_mean_latency: HistoryBuffer = HistoryBuffer(self.HISTORY_MAXLEN)
+        self._history_throughput: HistoryBuffer = HistoryBuffer(self.HISTORY_MAXLEN)
         self._history_oob_ack_ratio: HistoryBuffer = HistoryBuffer(self.HISTORY_MAXLEN)
 
         # Track last tick monotonic time to gate ~1 Hz sampling
@@ -532,6 +551,13 @@ class Supervisor:
         payload = msg.get("payload", {})
         ts = safe_float(msg.get("timestamp"), time.time())
         run_id = msg.get("run_id")
+        wire_frame = msg.get("_wire_frame")
+        if isinstance(wire_frame, dict):
+            self.packet_inspector = {
+                **wire_frame,
+                "source": expected_source,
+                "captured_at": time.time(),
+            }
 
         if self.run_id is None and run_id:
             self.run_id = run_id
@@ -539,14 +565,32 @@ class Supervisor:
         from common.constants import (
             MSG_TELEMETRY_A, MSG_TELEMETRY_B, MSG_EVENT,
             MSG_FEEDBACK_REPORT, MSG_RIS_COMMAND, MSG_RIS_ACK,
-            MSG_TELEMETRY_EVENT, MSG_CONTROLLER_STATE, MSG_TELEMETRY_UPDATE
+            MSG_TELEMETRY_EVENT, MSG_CONTROLLER_STATE, MSG_TELEMETRY_UPDATE,
         )
-        if mtype in (MSG_TELEMETRY_A, MSG_FEEDBACK_REPORT, MSG_TELEMETRY_UPDATE):
+        if mtype == MSG_LAPTOP_A_INIT:
+            self.process_laptop_a_init(payload, ts)
+        elif mtype in (MSG_TELEMETRY_A, MSG_FEEDBACK_REPORT, MSG_TELEMETRY_UPDATE):
             self.process_telemetry_a(payload, ts, msg.get("zone_id"))
         elif mtype in (MSG_TELEMETRY_B, MSG_CONTROLLER_STATE):
             self.process_telemetry_b(payload, ts, msg.get("zone_id"), msg.get("panel_id"))
         elif mtype in (MSG_EVENT, MSG_TELEMETRY_EVENT, MSG_RIS_COMMAND, MSG_RIS_ACK):
             self.process_event(payload, ts, expected_source, msg.get("zone_id"), msg.get("panel_id"))
+
+    def process_laptop_a_init(self, payload: dict, ts: float) -> None:
+        """Initialize panel state from Laptop A's canonical labeled setup."""
+        self.codebook_version = payload.get("codebook_version")
+        self.codebook_fingerprint = payload.get("codebook_fingerprint")
+        panels = payload.get("ris_panels", [])
+        if not isinstance(panels, list):
+            raise ValueError("Laptop A init ris_panels must be a list")
+        for data in panels:
+            if not isinstance(data, dict):
+                raise ValueError("Laptop A init panel must be an object")
+            panel_id = ids.label_to_panel(data.get("panel_id"))
+            panel = self.panels.get(panel_id)
+            if panel is None:
+                raise ValueError(f"unknown panel in Laptop A init: {data['panel_id']}")
+            panel.update(data, ts)
 
     def process_telemetry_a(self, payload: dict, ts: float, zone_id: Optional[str] = None):
         """Process telemetry sent by Laptop A."""
@@ -697,6 +741,12 @@ class Supervisor:
         panel_id: Optional[str] = None,
     ):
         """Process controller and RIS telemetry sent by Laptop B."""
+        codebook_version = payload.get("codebook_version")
+        codebook_fingerprint = payload.get("codebook_fingerprint")
+        if codebook_version is not None:
+            self.codebook_version = str(codebook_version)
+        if codebook_fingerprint is not None:
+            self.codebook_fingerprint = str(codebook_fingerprint)
         if payload.get("mock"):
             self._is_mock = True
         # 1. Controller decisions & status
@@ -734,7 +784,7 @@ class Supervisor:
         if "ris_panels" in payload and isinstance(payload["ris_panels"], list):
             for pdata in payload["ris_panels"]:
                 if isinstance(pdata, dict) and "panel_id" in pdata:
-                    pid = str(pdata["panel_id"])
+                    pid = ids.label_to_panel(pdata["panel_id"])
                     if pid in self.panels:
                         self.panels[pid].update(pdata, ts)
 
@@ -773,8 +823,8 @@ class Supervisor:
     def get_zone(self, zone_id: str) -> Optional[ZoneState]:
         return self.zones.get(zone_id)
 
-    def get_panel(self, panel_id: str) -> Optional[PanelState]:
-        return self.panels.get(panel_id)
+    def get_panel(self, panel_id: Union[int, str]) -> Optional[PanelState]:
+        return self.panels.get(ids.coerce_panel(panel_id))
 
     def get_pdu_summary(self) -> Dict[str, Any]:
         return {
@@ -812,6 +862,8 @@ class Supervisor:
         return {
             "run_id": self.run_id,
             "random_seed": self.random_seed,
+            "codebook_version": self.codebook_version,
+            "codebook_fingerprint": self.codebook_fingerprint,
             "elapsed_s": self.elapsed_s,
             "is_mock": self._is_mock,
             "peer_health": dict(self.peer_health),
@@ -826,10 +878,14 @@ class Supervisor:
                 "throughput_bps": self.overall_throughput_bps,
             },
             "zones": {zid: z.to_dict() for zid, z in self.zones.items()},
-            "panels": {pid: p.to_dict() for pid, p in self.panels.items()},
+            "panels": {
+                ids.panel_to_label(pid): p.to_dict()
+                for pid, p in self.panels.items()
+            },
             "oob": self.get_oob_summary(),
             "latest_decision": self.recent_decisions[-1] if self.recent_decisions else None,
             "latest_event": self.recent_events[-1] if self.recent_events else None,
+            "packet_inspector": self.packet_inspector,
         }
 
     # ------------------------------------------------------------------
@@ -857,11 +913,14 @@ class Supervisor:
         self._history_pdr.append(self.pdr, ts)
         self._refresh_rolling_plr(time.monotonic())
         self._history_rolling_plr.append(self._rolling_plr_pct, ts)
+        self._history_mean_latency.append(self.overall_mean_latency_ms, ts)
+        self._history_throughput.append(self.overall_throughput_bps, ts)
 
-        # Per-zone queue occupancy pct and SINR
+        # Per-zone queue occupancy, SINR, and PER
         for zid, z in self.zones.items():
             self._history_queue_pct[zid].append(z.queue_occupancy_pct, ts)
             self._history_sinr[zid].append(z.sinr_db, ts)
+            self._history_per[zid].append(z.estimated_per, ts)
 
         # OOB ack ratio
         self._history_oob_ack_ratio.append(self.oob.ack_ratio, ts)
@@ -879,6 +938,11 @@ class Supervisor:
             "sinr": {
                 zid: buf.as_list() for zid, buf in self._history_sinr.items()
             },
+            "per": {
+                zid: buf.as_list() for zid, buf in self._history_per.items()
+            },
+            "mean_latency_ms": self._history_mean_latency.as_list(),
+            "throughput_bps": self._history_throughput.as_list(),
             "oob_ack_ratio": self._history_oob_ack_ratio.as_list(),
         }
 

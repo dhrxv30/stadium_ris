@@ -7,6 +7,7 @@ from laptop_b.ris_channel import (
     ChannelModelParams, ChannelEvaluator, PanelRegistry,
     _fspl_db, _noise_power_dbm, LinkResult,
 )
+from common.codebook import DEFAULT as CODEBOOK
 from common.constants import ZONE_IDS
 
 
@@ -46,11 +47,14 @@ class TestChannelEvaluator:
         ev = self._build_eval()
         registry = self._build_registry()
         panels = registry.by_zone("Z1")
+        for panel in panels:
+            panel.codebook_index = 1
         geoms = [registry.geometries[p.panel_id] for p in panels]
         result = ev.evaluate(
             receiver_pos=np.array([40.0, 0.0, 0.0]),
             bs_pos=np.array([0.0, 0.0, 10.0]),
             active_panels=list(zip(panels, geoms)),
+            codebook_gain_db=CODEBOOK.gain_db(1, 1),
         )
         assert math.isfinite(result.sinr_db)
         assert math.isfinite(result.per)
@@ -60,6 +64,8 @@ class TestChannelEvaluator:
         ev = self._build_eval()
         registry = self._build_registry()
         panels = registry.by_zone("Z1")
+        for panel in panels:
+            panel.codebook_index = 1
         geoms = [registry.geometries[p.panel_id] for p in panels]
         result = ev.evaluate(
             receiver_pos=np.array([40.0, 0.0, 0.0]),
@@ -102,6 +108,8 @@ class TestChannelEvaluator:
         ev = self._build_eval()
         registry = self._build_registry()
         panels = registry.by_zone("Z1")
+        for panel in panels:
+            panel.codebook_index = 1
         geoms = [registry.geometries[p.panel_id] for p in panels]
         receiver = np.array([0.0, 100.0, 15.0])
         bs = np.array([0.0, 0.0, 40.0])
@@ -110,12 +118,14 @@ class TestChannelEvaluator:
             bs_pos=bs,
             active_panels=list(zip(panels, geoms)),
             codebook_angles=[0.0] * len(panels),
+            codebook_gain_db=CODEBOOK.gain_db(1, 1),
         )
         steered = ev.evaluate(
             receiver_pos=receiver,
             bs_pos=bs,
             active_panels=list(zip(panels, geoms)),
             codebook_angles=[math.radians(20.0)] * len(panels),
+            codebook_gain_db=CODEBOOK.gain_db(1, 1),
         )
 
         assert steered.ris_rx_dbm > baseline.ris_rx_dbm
@@ -144,7 +154,7 @@ class TestChannelEvaluator:
 
     def test_apply_config_updates_panel(self):
         registry = self._build_registry()
-        pid = "P01"
+        pid = 1
         ok = registry.apply_config(pid, codebook_index=3, command_id="cmd-abc")
         assert ok
         p = registry.panels[pid]
@@ -154,6 +164,6 @@ class TestChannelEvaluator:
 
     def test_apply_config_to_unhealthy_panel_fails(self):
         registry = self._build_registry()
-        registry.panels["P02"].health = "FAULT"
-        ok = registry.apply_config("P02", codebook_index=2, command_id="cmd-xyz")
+        registry.panels[2].health = "FAULT"
+        ok = registry.apply_config(2, codebook_index=2, command_id="cmd-xyz")
         assert not ok

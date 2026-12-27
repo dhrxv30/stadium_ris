@@ -35,9 +35,10 @@ Values are for 2-bit phase, 4 x 4 elements per panel and a 15 dB cap. They are m
 |---|---|---|---|
 | CB_0 | Neutral / OFF | 0 dB | 0 dB |
 | CB_1 to CB_5 | Full-aperture beam on Z1 to Z5 | 6.82 dB | 0 dB |
-| CB_6 to CB_10 | Half-aperture beam over adjacent pair (Z1+Z5, Z5+Z4, Z4+Z3, Z3+Z2, Z2+Z1) | 4.51 dB each | 0 dB |
+| CB_6 to CB_7 | Half-aperture beam over Z1+Z5 and Z5+Z4 | 4.51 dB each | 0 dB |
 
-To get CB_0 to CB_8 only, use `Codebook(specs=default_specs()[:8])`.
+The runtime uses eight entries total (CB_0..CB_7), matching `config/ris.yaml`.
+Additional wide-beam entries remain available through `default_specs()` for explicit custom codebooks.
 
 ## Gain model
 

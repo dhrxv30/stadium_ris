@@ -9,6 +9,10 @@ stale_after_s: 5.0                    # feedback whose window_end is older than 
 # Scheduler: "congestion_aware" | "baseline"
 scheduler: congestion_aware
 
+# RIS policy: neutral | static_focus | seeded_random | cyclic_codebook |
+# sinr_greedy | congestion_priority | hysteretic_adaptive
+operating_policy: hysteretic_adaptive
+
 # Channel model parameters (simulation only; see laptop_b/ris_channel.py for model assumptions)
 freq_hz: 3500000000.0       # 3.5 GHz (example Sub-6GHz band)
 path_loss_exp: 2.5

@@ -75,21 +75,14 @@ try:
     from laptop_c.dashboard.app import (
         _na,
         _congestion_tone,
-        _health_color,
-        _congestion_color,
-        _panel_status_color,
-        _panel_health_color,
-        BG, GREEN, YELLOW, RED, ORANGE, GRAY, TEXT_DIM,
+        _health_tone,
+        _panel_status_tone,
+        _panel_health_tone,
+        catwalk_ring_positions,
     )
     _APP_IMPORTABLE = True
 except Exception:
     _APP_IMPORTABLE = False
-
-try:
-    from laptop_c.dashboard.app import _congestion_tone
-    _CONGESTION_TONE_IMPORTABLE = True
-except Exception:
-    _CONGESTION_TONE_IMPORTABLE = False
 
 
 # ── 1. Helper function unit tests ──────────────────────────────────────────────
@@ -116,7 +109,7 @@ class TestDashboardHelpers(unittest.TestCase):
     def test_na_zero_not_na(self):
         self.assertEqual(_na(0), "0")
 
-    @unittest.skipUnless(_CONGESTION_TONE_IMPORTABLE, "dashboard.app not importable")
+    @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
     def test_congestion_tones_match_controller_states(self):
         self.assertEqual(_congestion_tone("NORMAL"), "green")
         self.assertEqual(_congestion_tone("MODERATE"), "yellow")
@@ -125,48 +118,60 @@ class TestDashboardHelpers(unittest.TestCase):
         self.assertEqual(_congestion_tone("UNKNOWN"), "gray")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
-    def test_health_color_connected(self):
-        self.assertEqual(_health_color("CONNECTED"), GREEN)
+    def test_health_tone_connected(self):
+        self.assertEqual(_health_tone("CONNECTED"), "green")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
-    def test_health_color_never_connected(self):
-        self.assertEqual(_health_color("NEVER_CONNECTED"), GRAY)
+    def test_health_tone_never_connected(self):
+        self.assertEqual(_health_tone("NEVER_CONNECTED"), "gray")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
-    def test_health_color_stale(self):
-        self.assertEqual(_health_color("STALE"), ORANGE)
+    def test_health_tone_stale(self):
+        self.assertEqual(_health_tone("STALE"), "orange")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
-    def test_health_color_disconnected(self):
-        self.assertEqual(_health_color("DISCONNECTED"), GRAY)
+    def test_health_tone_disconnected(self):
+        self.assertEqual(_health_tone("DISCONNECTED"), "gray")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
-    def test_congestion_color_normal(self):
-        self.assertEqual(_congestion_color("NORMAL"), GREEN)
+    def test_congestion_tone_normal(self):
+        self.assertEqual(_congestion_tone("NORMAL"), "green")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
-    def test_congestion_color_elevated(self):
-        self.assertEqual(_congestion_color("ELEVATED"), YELLOW)
+    def test_congestion_tone_elevated(self):
+        self.assertEqual(_congestion_tone("ELEVATED"), "yellow")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
-    def test_congestion_color_congested(self):
-        self.assertEqual(_congestion_color("CONGESTED"), RED)
+    def test_congestion_tone_congested(self):
+        self.assertEqual(_congestion_tone("CONGESTED"), "red")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
     def test_panel_status_applied(self):
-        self.assertEqual(_panel_status_color("APPLIED"), GREEN)
+        self.assertEqual(_panel_status_tone("APPLIED"), "green")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
     def test_panel_status_failed(self):
-        self.assertEqual(_panel_status_color("FAILED"), RED)
+        self.assertEqual(_panel_status_tone("FAILED"), "red")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
     def test_panel_health_ok(self):
-        self.assertEqual(_panel_health_color("OK"), GREEN)
+        self.assertEqual(_panel_health_tone("OK"), "green")
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
     def test_panel_health_offline(self):
-        self.assertEqual(_panel_health_color("OFFLINE"), RED)
+        self.assertEqual(_panel_health_tone("OFFLINE"), "red")
+
+    @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
+    def test_catwalk_ring_has_all_32_positions(self):
+        positions = catwalk_ring_positions(640, 180)
+        self.assertEqual(len(positions), 32)
+        self.assertIn("P1", positions)
+        self.assertIn("P32", positions)
+
+    @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
+    def test_catwalk_ring_rejects_empty_layout(self):
+        with self.assertRaises(ValueError):
+            catwalk_ring_positions(640, 180, panel_count=0)
 
 
 # ── 2. Scenario: all-N/A snapshot ─────────────────────────────────────────────
@@ -232,8 +237,8 @@ class TestStaleSnapshot(unittest.TestCase):
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
     def test_stale_health_color(self):
-        self.assertEqual(_health_color("STALE"),        ORANGE)
-        self.assertEqual(_health_color("DISCONNECTED"), GRAY)
+        self.assertEqual(_health_tone("STALE"), "orange")
+        self.assertEqual(_health_tone("DISCONNECTED"), "gray")
 
     def test_zone_data_still_present_when_stale(self):
         """Data must still be accessible (last-known); dashboard greys it, not deletes it."""
@@ -347,7 +352,7 @@ class TestCongestedZoneSnapshot(unittest.TestCase):
 
     @unittest.skipUnless(_APP_IMPORTABLE, "dashboard.app not importable")
     def test_congested_zone_color(self):
-        self.assertEqual(_congestion_color("CONGESTED"), RED)
+        self.assertEqual(_congestion_tone("CONGESTED"), "red")
 
     def test_elevated_zone_in_snapshot(self):
         sup = Supervisor(run_id="run-elev")

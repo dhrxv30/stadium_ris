@@ -13,6 +13,7 @@ from common.validation import load_config
 from laptop_a.main import LaptopASystem
 from laptop_a.pdu_gateway import SchedulePolicy
 from laptop_b.controller import ControllerB
+from common.codebook import DEFAULT as CODEBOOK
 
 
 def test_ris_phase_update_changes_model_gain_for_zone():
@@ -26,26 +27,25 @@ def test_ris_phase_update_changes_model_gain_for_zone():
             show_dashboard=False,
         )
         try:
-            baseline_gain = system_a.receiver_model.get_ris_gain_for_zone(2)
+            baseline_gain = system_a.receiver_model.get_ris_gain_for_zone(3)
             ok = system_a._apply_control_update({
                 "message_type": "RIS_STATE_UPDATE",
                 "update_id": "phase-gain-test",
                 "cmd_id": "phase-gain-test",
                 "config_version": 1,
                 "zone_id": "Z3",
-                "codebook_index": 7,
-                "zone_sinr_offset_db": 0.0,
+                "codebook": "CB_3",
+                "codebook_version": CODEBOOK.version,
                 "panels": [{
-                    "panel_id": 0,
+                    "panel_id": "P15",
                     "config_version": 1,
-                    "phase": 7,
-                    "target_zones": [2],
+                    "target_zones": ["Z3"],
                     "active": True,
                 }],
             })
             assert ok["status"] == "applied"
-            assert system_a.receiver_model.ris_state[0]["gain_db"] > 0.0
-            after_gain = system_a.receiver_model.get_ris_gain_for_zone(2)
+            assert system_a.receiver_model.ris_state[15]["gain_db"] > 0.0
+            after_gain = system_a.receiver_model.get_ris_gain_for_zone(3)
             assert after_gain > baseline_gain
         finally:
             system_a.shutdown()
@@ -109,11 +109,11 @@ async def _exercise_control_update_round_trip():
                     "cmd_id": "command-1",
                     "config_version": 1,
                     "zone_id": "Z3",
-                    "codebook_index": 2,
-                    "zone_sinr_offset_db": 3.5,
+                    "codebook": "CB_3",
+                    "codebook_version": CODEBOOK.version,
                     "panels": [{
-                        "panel_id": 0,
-                        "target_zones": [2],
+                        "panel_id": "P15",
+                        "target_zones": ["Z3"],
                         "active": True,
                     }],
                 },
@@ -127,8 +127,8 @@ async def _exercise_control_update_round_trip():
                 assert await asyncio.wait_for(sender, 2.0)
 
             assert system_a.pdu_gateway.schedule_policy == SchedulePolicy.WEIGHTED
-            assert system_a.receiver_model.ris_state[0]["phase"] == 2
-            assert system_a.receiver_model.zone_sinr_offset[2] == 3.5
+            assert system_a.receiver_model.ris_state[15]["codebook_index"] == 3
+            assert system_a.receiver_model.zone_sinr_offset[2] == 0.0
             assert controller_b.stats["control_updates_applied"] == 2
             assert controller_b.stats["ris_updates_applied"] == 1
             assert controller_b.stats["scheduling_updates_applied"] == 1
@@ -157,6 +157,8 @@ async def _exercise_congestion_to_applied_ris_update():
         )
         system_a.receiver_model.cfg.fading_enabled = False
         system_a.population.zones[2].nlos_base_prob = 0.0
+        receiver_id = system_a.population.get_receivers(2)[0]
+        sinr_before_update = system_a.receiver_model.compute_sinr(receiver_id)[0]
 
         config_dir = str(Path(__file__).resolve().parents[1] / "config")
         controller_b = ControllerB(load_config(config_dir), "closed-loop-run")
@@ -229,28 +231,23 @@ async def _exercise_congestion_to_applied_ris_update():
             assert result.decision == "APPLY"
             assert result.observed_sinr_db == 4.0
             assert system_a.metrics.snapshot()["oob"]["ris_updates_received"] == 1
+            assert system_a.metrics.snapshot()["oob"]["ris_updates_applied"] == 1
             assert system_a.metrics.snapshot()["oob"]["scheduling_updates_received"] == 1
-            assert system_a.receiver_model.zone_sinr_offset[2] == pytest.approx(
-                result.predicted_sinr_gain_db
-            )
+            assert system_a.receiver_model.zone_sinr_offset[2] == 0.0
+            assert result.selected_codebook == 3
 
             applied_panels = controller_b.panels.by_zone("Z3")
             assert len(applied_panels) == 6
             assert all(panel.config_version == 1 for panel in applied_panels)
             assert all(
-                system_a.receiver_model.ris_state[index]["phase"]
+                system_a.receiver_model.ris_state[index]["codebook_index"]
                 == result.selected_codebook
-                for index in range(14, 20)
+                for index in range(15, 21)
             )
 
-            receiver_id = system_a.population.get_receivers(2)[0]
-            system_a.receiver_model.set_zone_sinr_offset(2, 0.0)
-            before = system_a.receiver_model.compute_sinr(receiver_id)[0]
-            system_a.receiver_model.set_zone_sinr_offset(
-                2, result.predicted_sinr_gain_db
-            )
-            after = system_a.receiver_model.compute_sinr(receiver_id)[0]
-            assert after - before == pytest.approx(result.predicted_sinr_gain_db)
+            assert system_a.receiver_model.get_ris_gain_for_zone(3) > 0.0
+            sinr_after_update = system_a.receiver_model.compute_sinr(receiver_id)[0]
+            assert sinr_after_update > sinr_before_update
         finally:
             if ack_task is not None:
                 ack_task.cancel()
@@ -284,6 +281,7 @@ async def _exercise_default_channel_feedback_drives_scheduling():
             load_config(str(Path(__file__).resolve().parents[1] / "config")),
             "default-loss-run",
         )
+        controller_b.scheduler.policy.cooldown_s = 0.0
         writer = None
         ack_task = None
         try:
@@ -322,7 +320,10 @@ async def _exercise_default_channel_feedback_drives_scheduling():
                 await asyncio.sleep(0.01)
 
             assert system_a.metrics.snapshot()["global"]["pdu_dropped"] > 0
-            assert controller_b.zones.zones["Z4"].congestion_state == "CONGESTED"
+            assert controller_b.zones.zones["Z4"].congestion_state in {
+                "CONGESTED",
+                "SEVERE",
+            }
             await controller_b.closed_loop._iterate()
             while controller_b.stats["scheduling_updates_applied"] < 1:
                 if asyncio.get_running_loop().time() >= deadline + 2.0:

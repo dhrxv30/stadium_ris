@@ -1,9 +1,8 @@
-"""common/ids.py - the ONE translation point for zone and panel IDs.
+"""Shared ID helpers - the ONE translation point for zone and panel IDs.
 
 Internally every ID is a plain int (zones 1..5, panels 1..32).
 At message boundaries IDs are strings: "Z1".."Z5", "P1".."P32".
 Everything else in the project imports these functions; nobody builds "Z%d" by hand.
-If you already have common/ids.py, keep yours and make sure it exposes the same names.
 """
 from __future__ import annotations
 

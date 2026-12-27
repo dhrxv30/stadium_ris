@@ -16,6 +16,8 @@ from pathlib import Path
 import numpy as np
 
 from common.constants import (MSG_FEEDBACK_REPORT, MSG_HEARTBEAT, PROTOCOL_VERSION)
+from common import ids
+from common.codebook import DEFAULT as CODEBOOK
 from common.framing import FrameDecoder, FramingError, encode_frame
 from common.messages import MessageError, decode_message
 from common.validation import ValidationError, validate_message
@@ -26,6 +28,7 @@ from laptop_b.ris_optimizer import RISOptimizer, OptimizerPolicy
 from laptop_b.oob_controller import OOBController, OOBChannelParams
 from laptop_b.scheduler import CongestionScheduler, CongestionSchedulerPolicy, make_scheduler
 from laptop_b.closed_loop import ClosedLoopEngine, _DEFAULT_ZONE_CENTERS, _DEFAULT_NLOS
+from laptop_b.ris_policies import RISPPolicyController
 from laptop_b.report_writer import ReportWriter
 from laptop_b.zone_manager import ACCEPTED, NA
 
@@ -43,6 +46,20 @@ class ControllerB:
         ris = cfg["ris"]
         net = cfg["network"]
         stad = cfg["stadium"]
+        if ris["codebook_size"] != len(CODEBOOK):
+            raise ValueError(
+                f"ris.codebook_size={ris['codebook_size']} does not match "
+                f"shared codebook size {len(CODEBOOK)}"
+            )
+        canonical_panel_counts = [
+            len(CODEBOOK.layout.panels_of(zone))
+            for zone in range(1, len(stad["zones"]) + 1)
+        ]
+        if ris["zone_panel_counts"] != canonical_panel_counts:
+            raise ValueError(
+                "ris.zone_panel_counts does not match the shared codebook panel layout"
+            )
+        CODEBOOK.validate_index(ris["initial_codebook_index"])
 
         # --- Zone manager (B2) ---
         self.zones = ZoneManager(
@@ -77,12 +94,17 @@ class ControllerB:
                     "optimizer_min_sinr_gain_db", 0.01
                 ),
             ),
-            codebook_size=ris["codebook_size"],
+            codebook_size=len(CODEBOOK),
             zone_centers=_DEFAULT_ZONE_CENTERS,
             zone_nlos_flags=_DEFAULT_NLOS,
             bs_pos=np.array([0.0, 0.0, 10.0]),
             seed=net["run"]["seed"],
             logger=self.log,
+        )
+        self.ris_policy = RISPPolicyController(
+            name=ris.get("operating_policy", "hysteretic_adaptive"),
+            seed=net["run"]["seed"],
+            codebook_size=len(CODEBOOK),
         )
 
         # --- OOB controller (B6) ---
@@ -111,6 +133,7 @@ class ControllerB:
             closed_loop_enabled=(mode != "baseline"),
             optimize_interval_s=cfg.get("ris", {}).get("optimizer_interval_s", 5.0),
             control_update_sender=self.send_control_update,
+            ris_policy=self.ris_policy,
         )
 
         # --- Networking ---
@@ -128,12 +151,14 @@ class ControllerB:
     # ---------------------------------------------------------------- OOB callbacks
 
     def _on_oob_acked(self, cmd):
-        self.log.info("[OOB ACK] cmd=%s panel=%s codebook=%d (simulated)",
-                      cmd.cmd_id, cmd.target_panel_id, cmd.codebook_index)
+        self.log.info("[OOB ACK] cmd=%s panel=%s codebook=%s (simulated)",
+                      cmd.cmd_id, ids.panel_to_label(cmd.target_panel_id),
+                      CODEBOOK.index_to_label(cmd.codebook_index))
 
     def _on_oob_failed(self, cmd):
         self.log.warning("[OOB FAIL] cmd=%s panel=%s after %d retries",
-                         cmd.cmd_id, cmd.target_panel_id, cmd.retry_count)
+                         cmd.cmd_id, ids.panel_to_label(cmd.target_panel_id),
+                         cmd.retry_count)
 
     # ---------------------------------------------------------------- lifecycle
 
@@ -238,6 +263,7 @@ class ControllerB:
             self._pending_control_acks[update_id] = (
                 ack_future,
                 expected_ack_type,
+                update_type == "RIS_STATE_UPDATE",
             )
             try:
                 raw = json.dumps(
@@ -275,12 +301,23 @@ class ControllerB:
             self.stats["control_acks_unmatched"] += 1
             self.log.warning("unmatched Laptop A control ACK: %s", update_id)
             return
-        future, expected_ack_type = pending
+        future, expected_ack_type, verify_codebook = pending
         if future.done():
             return
         if message.get("message_type") != expected_ack_type:
             self.stats["control_acks_malformed"] += 1
             self.log.warning("unexpected ACK type for Laptop A update %s", update_id)
+            future.set_result("rejected")
+            return
+        if (
+            verify_codebook
+            and message.get("codebook_version") != CODEBOOK.version
+        ):
+            self.stats["control_acks_malformed"] += 1
+            self.log.warning(
+                "Laptop A acknowledged RIS update %s with a mismatched codebook version",
+                update_id,
+            )
             future.set_result("rejected")
             return
         future.set_result(message.get("status", "rejected"))
@@ -350,6 +387,7 @@ class ControllerB:
             oob_controller=self.oob,
             scheduler=sched,
             optimizer=self.optimizer,
+            ris_policy=self.ris_policy,
         )
         self.log.info("CSV reports written to %s", run_dir)
 
@@ -365,14 +403,21 @@ class ControllerB:
             "NOTE: RIS panels, channel model, and OOB link are SIMULATED in software.",
             f"Zones: {len(self.zones.zones)}   RIS panels: {self.panels.total} (virtual, passive)",
             f"Scheduler: {getattr(self.scheduler, 'NAME', 'UNKNOWN')}",
+            f"RIS operating policy: {self.ris_policy.name} (seed={self.ris_policy.seed})",
             f"OOB: delay={self.oob.params.delay_s}s  loss={self.oob.params.loss_probability:.0%}  "
             f"retries={self.oob.params.retry_limit}",
             "-" * 60,
         ]
         for zid in self.zones.zones:
-            ids = [p.panel_id for p in self.panels.by_zone(zid)]
+            panel_ids = [
+                ids.panel_to_label(p.panel_id)
+                for p in self.panels.by_zone(zid)
+            ]
             nlos = "NLoS" if _DEFAULT_NLOS.get(zid) else "LoS"
-            lines.append(f"  {zid}: {len(ids):2d} panels [{ids[0]}..{ids[-1]}]  {nlos}")
+            lines.append(
+                f"  {zid}: {len(panel_ids):2d} panels "
+                f"[{panel_ids[0]}..{panel_ids[-1]}]  {nlos}"
+            )
         lines.append("=" * 60)
         return "\n".join(lines)
 
@@ -397,6 +442,7 @@ class ControllerB:
             f"rejected={s['control_updates_rejected']} | "
             f"failed={s['control_updates_failed']} | "
             f"no A link={s['control_updates_no_connection']}",
+            f"RIS operating policy={self.ris_policy.name} (seed={self.ris_policy.seed})",
             "ZONES:",
             *zone_lines,
             f"RIS panels: total={self.panels.total} | active configs={self.panels.active_configs} | "
@@ -419,8 +465,8 @@ class ControllerB:
                 "decision": "RIS_RECONFIGURE" if applied else "RIS_UPDATE_NOT_APPLIED",
                 "reason": latest.reason,
                 "zone_id": latest.zone_id,
-                "panel_id": latest.target_panel_id,
-                "config": f"CB_{latest.codebook_index}",
+                "panel_id": ids.panel_to_label(latest.target_panel_id),
+                "config": CODEBOOK.index_to_label(latest.codebook_index),
             }
 
         zones = {}
@@ -442,10 +488,10 @@ class ControllerB:
             if status == "ACKED":
                 status = "APPLIED"
             panels.append({
-                "panel_id": panel.panel_id,
+                "panel_id": ids.panel_to_label(panel.panel_id),
                 "zone_id": panel.zone_id,
                 "current_config": (
-                    f"CB_{panel.codebook_index}"
+                    CODEBOOK.index_to_label(panel.codebook_index)
                     if panel.codebook_index is not None else None
                 ),
                 "config_version": panel.config_version,
@@ -463,13 +509,18 @@ class ControllerB:
             "a_control_updates_applied": self.stats.get("control_updates_applied", 0),
             "a_control_updates_rejected": self.stats.get("control_updates_rejected", 0),
             "a_ris_updates_applied": self.stats.get("ris_updates_applied", 0),
+            "codebook_version": CODEBOOK.version,
+            "codebook_fingerprint": CODEBOOK.fingerprint,
             "a_scheduling_updates_applied": self.stats.get(
                 "scheduling_updates_applied", 0
             ),
         })
         return {
+            "codebook_version": CODEBOOK.version,
+            "codebook_fingerprint": CODEBOOK.fingerprint,
             "controller_status": {
                 "active_policy": getattr(self.scheduler, "NAME", "UNKNOWN"),
+                "ris_policy": self.ris_policy.name,
                 "last_decision": last_decision,
             },
             "zones": zones,

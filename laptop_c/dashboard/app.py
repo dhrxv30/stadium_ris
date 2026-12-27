@@ -35,13 +35,19 @@ Visual design lives in _theme.py (tokens + rounded cards, pills, tabs, bars).
 from __future__ import annotations
 
 import queue
+import math
 import threading
 import time
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Dict, List, Optional
 
-from common.constants import ZONE_IDS
+from common.constants import NUM_PANELS, ZONE_IDS
+from metrics.metric_definitions import (
+    INTERPRETATION_RULES,
+    METRIC_DEFINITIONS,
+    REFERENCE_POLICY,
+)
 from laptop_c.dashboard import _theme as T
 from laptop_c.dashboard._theme import (
     BG, SURFACE, SURFACE2, OUTLINE, TEXT, TEXT_DIM, TEXT_FAINT, BLUE, ZONE_CLR,
@@ -128,6 +134,123 @@ def _divider(parent: tk.Misc, bg: str = OUTLINE) -> tk.Frame:
     return tk.Frame(parent, bg=bg, height=1)
 
 
+def _scrollable_frame(parent: tk.Widget) -> tk.Frame:
+    outer = tk.Frame(parent, bg=BG)
+    outer.pack(fill="both", expand=True)
+    canvas = tk.Canvas(outer, bg=BG, highlightthickness=0)
+    scrollbar = ttk.Scrollbar(
+        outer, orient="vertical", style="Slim.Vertical.TScrollbar",
+        command=canvas.yview,
+    )
+    content = tk.Frame(canvas, bg=BG)
+    window = canvas.create_window((0, 0), window=content, anchor="nw")
+    content.bind(
+        "<Configure>",
+        lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
+    )
+    canvas.bind(
+        "<Configure>",
+        lambda event: canvas.itemconfigure(window, width=event.width),
+    )
+    canvas.configure(yscrollcommand=scrollbar.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+    return content
+
+
+def catwalk_ring_positions(
+    width: int, height: int, panel_count: int = NUM_PANELS
+) -> Dict[str, tuple]:
+    """Return evenly spaced screen positions for the virtual catwalk panels."""
+    if panel_count < 1:
+        raise ValueError("panel_count must be positive")
+    center_x, center_y = width / 2.0, height / 2.0
+    radius_x = max(1.0, width * 0.39)
+    radius_y = max(1.0, height * 0.34)
+    return {
+        f"P{index}": (
+            center_x + radius_x * math.cos(
+                -math.pi / 2 + 2 * math.pi * (index - 1) / panel_count
+            ),
+            center_y + radius_y * math.sin(
+                -math.pi / 2 + 2 * math.pi * (index - 1) / panel_count
+            ),
+        )
+        for index in range(1, panel_count + 1)
+    }
+
+
+class CatwalkRing(tk.Canvas):
+    """Live 2D view of the 32 virtual panels around the simulated catwalk."""
+
+    def __init__(self, parent: tk.Misc, on_select, **kwargs) -> None:
+        super().__init__(
+            parent, height=180, bg=SURFACE, highlightthickness=0, **kwargs
+        )
+        self._on_select = on_select
+        self._panels: Dict[str, Dict] = {}
+        self._selected = "P1"
+        self._positions: Dict[str, tuple] = {}
+        self.bind("<Configure>", lambda _event: self._draw())
+        self.bind("<Button-1>", self._select_nearest)
+
+    def update_panels(self, panels: Dict, selected: str) -> None:
+        self._panels = panels
+        self._selected = selected
+        self._draw()
+
+    def _draw(self) -> None:
+        self.delete("all")
+        width = max(self.winfo_width(), 320)
+        height = max(self.winfo_height(), 180)
+        self._positions = catwalk_ring_positions(width, height)
+        center_x, center_y = width / 2.0, height / 2.0
+        self.create_oval(
+            center_x - width * 0.39, center_y - height * 0.34,
+            center_x + width * 0.39, center_y + height * 0.34,
+            outline=OUTLINE, width=2, dash=(5, 4),
+        )
+        self.create_text(
+            center_x, center_y - 5, text="CATWALK RING",
+            fill=TEXT, font=font(11, "bold"),
+        )
+        self.create_text(
+            center_x, center_y + 14, text="32 virtual RIS panels",
+            fill=TEXT_FAINT, font=font(8),
+        )
+        for panel_id, (x, y) in self._positions.items():
+            panel = self._panels.get(panel_id, {})
+            health = str(panel.get("health_state", "OK")).upper()
+            status = str(panel.get("command_status", "IDLE")).upper()
+            config = panel.get("current_config", "CB_0")
+            if health == "OFFLINE" or status == "FAILED":
+                color = _solid("red")
+            elif status == "PENDING":
+                color = _solid("yellow")
+            elif health == "DEGRADED":
+                color = _solid("orange")
+            elif config != "CB_0" or status == "APPLIED":
+                color = _solid("green")
+            else:
+                color = _solid("gray")
+            radius = 6 if panel_id == self._selected else 4
+            self.create_oval(
+                x - radius, y - radius, x + radius, y + radius,
+                fill=color, outline=BLUE if panel_id == self._selected else SURFACE,
+                width=2, tags=(panel_id,),
+            )
+
+    def _select_nearest(self, event) -> None:
+        if not self._positions:
+            return
+        panel_id, (x, y) = min(
+            self._positions.items(),
+            key=lambda item: (item[1][0] - event.x) ** 2 + (item[1][1] - event.y) ** 2,
+        )
+        if (x - event.x) ** 2 + (y - event.y) ** 2 <= 15 ** 2:
+            self._on_select(panel_id)
+
+
 # ── Main Dashboard Application ─────────────────────────────────────────────────
 
 class DashboardApp:
@@ -157,6 +280,7 @@ class DashboardApp:
         # OOB command history for "last commands" list
         self._oob_hist: List[str] = []
         self._mock_shown = False
+        self._selected_panel = "P1"
 
         self._build_ui()
         self._root.after(REFRESH_MS, self._refresh)
@@ -243,6 +367,8 @@ class DashboardApp:
                 self._update_oob(snap)
                 self._update_zones(snap)
                 self._update_ris_grid(snap)
+                self._update_packet_inspector(snap)
+                self._update_panel_detail(snap.get("panels", {}))
                 self._update_events(events)
                 self._update_charts(history)
             except Exception:
@@ -268,7 +394,9 @@ class DashboardApp:
         self._pages: List[tk.Frame] = []
         # TabBar fires on_select once during __init__ (before pages exist);
         # _show_page tolerates that and we call it again after building.
-        self._tabbar = TabBar(self._root, ["Overview", "RIS panels", "Trends", "Events"],
+        self._tabbar = TabBar(
+            self._root,
+            ["Overview", "RIS panels", "Trends", "Events", "Metrics"],
                               on_select=self._show_page)
         self._tabbar.pack(fill="x")
         _divider(self._root).pack(fill="x")
@@ -276,11 +404,18 @@ class DashboardApp:
         host = tk.Frame(self._root, bg=BG)
         host.pack(fill="both", expand=True)
         for build in (self._build_overview, self._build_ris_tab,
-                      self._build_trends_tab, self._build_events_tab):
+                      self._build_trends_tab, self._build_events_tab,
+                      self._build_metrics_tab):
             page = tk.Frame(host, bg=BG)
             self._pages.append(page)
             build(page)
         self._show_page(0)
+        tk.Label(
+            self._root,
+            text="SIMULATION ONLY — RIS, radio propagation, packet delivery, and OOB behavior are modeled; no physical RF hardware is connected.",
+            bg="#fff4e5", fg="#8a3c00", font=font(9, "bold"), anchor="w",
+            padx=PAGE_PAD, pady=5,
+        ).pack(side="bottom", fill="x")
 
     def _show_page(self, i: int) -> None:
         pages = getattr(self, "_pages", [])
@@ -678,7 +813,7 @@ class DashboardApp:
         head = tk.Frame(parent, bg=BG)
         head.pack(fill="x", pady=(0, 10))
         tk.Label(head, text="RIS panels", bg=BG, fg=TEXT, font=font(13, "bold")).pack(side="left")
-        tk.Label(head, text="32 passive tiles in an 8 × 4 grid", bg=BG, fg=TEXT_FAINT,
+        tk.Label(head, text="32 virtual passive panels", bg=BG, fg=TEXT_FAINT,
                  font=font(9)).pack(side="left", padx=(10, 0))
 
         # legend, right-aligned in the same row
@@ -686,6 +821,22 @@ class DashboardApp:
                            ("Applied", "green"), ("Idle", "gray")]:
             Chip(head, text, tone, bg=BG, dot=True, size=8, padx=8, pady=2).pack(
                 side="right", padx=(6, 0))
+
+        ring_row = tk.Frame(parent, bg=BG)
+        ring_row.pack(fill="x", pady=(0, 8))
+        self._catwalk_ring = CatwalkRing(
+            ring_row, self._select_panel, width=620,
+        )
+        self._catwalk_ring.pack(side="left", fill="both", expand=True)
+        detail_card = Card(ring_row, bg=BG, pad=(14, 12))
+        detail_card.pack(side="right", fill="y", padx=(GAP, 0))
+        _card_title(detail_card.body, "Selected panel")
+        self._panel_detail_label = tk.Label(
+            detail_card.body, text="P1 — awaiting telemetry", bg=SURFACE,
+            fg=TEXT_DIM, font=mono(9), justify="left", anchor="nw",
+            width=34, height=8,
+        )
+        self._panel_detail_label.pack(fill="both", expand=True)
 
         grid = tk.Frame(parent, bg=BG)
         grid.pack(fill="both", expand=True)
@@ -726,14 +877,20 @@ class DashboardApp:
         hlth_lbl = tk.Label(tf, text="OK", bg=SURFACE, fg=_fg("green"),
                             font=font(9, "bold"), anchor="w")
         hlth_lbl.pack(fill="x")
+        details_lbl = tk.Label(
+            tf, text="Gain N/A  SINR N/A  PER N/A", bg=SURFACE,
+            fg=TEXT_FAINT, font=mono(7), anchor="w",
+        )
+        details_lbl.pack(fill="x", pady=(3, 0))
 
         return dict(card=card, zone=zone_lbl, cfg=cfg_lbl, ver=ver_lbl,
-                    stat=stat_dot, hlth=hlth_lbl)
+                    stat=stat_dot, hlth=hlth_lbl, details=details_lbl)
 
     def _update_ris_grid(self, snap: Dict) -> None:
         panels = snap.get("panels", {})
         ph     = snap.get("peer_health", {})
         stale  = ph.get("B", "") != "CONNECTED"
+        self._catwalk_ring.update_panels(panels, self._selected_panel)
 
         for pid, wmap in self._panel_tiles.items():
             p    = panels.get(pid, {})
@@ -755,24 +912,79 @@ class DashboardApp:
             wmap["stat"].config(fg=stat_color)
             wmap["hlth"].config(text=hlth[:8].capitalize() if hlth != "OK" else "OK",
                                 fg=hlth_color)
+            details = (
+                f"Gain {_na(p.get('gain_db'), '.1f', 'dB')}  "
+                f"SINR {_na(p.get('last_sinr_db'), '.1f')}  "
+                f"PER {_na(p.get('last_per'), '.3f')}"
+            )
+            wmap["details"].config(
+                text=details,
+                fg=TEXT_FAINT if stale else TEXT_DIM,
+            )
+
+    def _select_panel(self, panel_id: str) -> None:
+        self._selected_panel = panel_id
+        if self._last_view is not None:
+            snapshot = self._last_view["snapshot"]
+            panels = snapshot.get("panels", {})
+            self._catwalk_ring.update_panels(panels, panel_id)
+            self._update_panel_detail(panels)
+
+    def _update_panel_detail(self, panels: Dict) -> None:
+        panel = panels.get(self._selected_panel)
+        if not panel:
+            text = f"{self._selected_panel} — awaiting telemetry"
+        else:
+            updated_ts = panel.get("last_update_ts")
+            updated = (
+                time.strftime("%H:%M:%S", time.localtime(updated_ts))
+                if updated_ts else "N/A"
+            )
+            text = (
+                f"{self._selected_panel}  |  {panel.get('zone_id', 'N/A')}\n"
+                f"Codebook: {panel.get('current_config', 'N/A')}\n"
+                f"Version: {panel.get('config_version', 'N/A')}\n"
+                f"Command: {panel.get('command_status', 'N/A')}\n"
+                f"Health: {panel.get('health_state', 'N/A')}\n"
+                f"Gain: {_na(panel.get('gain_db'), '.2f', ' dB')}\n"
+                f"Last SINR: {_na(panel.get('last_sinr_db'), '.2f', ' dB')}\n"
+                f"Last PER: {_na(panel.get('last_per'), '.4f')}\n"
+                f"Updated: {updated}"
+            )
+        self._panel_detail_label.config(text=text)
 
     # ── Tab 3: Trends ─────────────────────────────────────────────────────────
 
     def _build_trends_tab(self, parent: tk.Frame) -> None:
         from laptop_c.dashboard._charts import SparklineChart, MultiLineChart
 
+        host = _scrollable_frame(parent)
+        host.columnconfigure(0, weight=1, uniform="trend")
+        host.columnconfigure(1, weight=1, uniform="trend")
+
         def _section(title: str, note: str = "") -> tk.Canvas:
-            card = Card(parent, bg=BG)
-            card.pack(fill="both", expand=True, pady=(0, GAP))
+            index = len(self._trend_canvases)
+            card = Card(host, bg=BG)
+            card.grid(
+                row=index // 2, column=index % 2, sticky="nsew",
+                padx=(0 if index % 2 == 0 else GAP // 2, GAP // 2 if index % 2 == 0 else 0),
+                pady=(0, GAP),
+            )
             _card_title(card.body, title, note)
-            c = tk.Canvas(card.body, height=120, bg=SURFACE, highlightthickness=0)
+            c = tk.Canvas(card.body, height=135, bg=SURFACE, highlightthickness=0)
             c.pack(fill="both", expand=True)
+            self._trend_canvases.append(c)
             return c
 
+        self._trend_canvases = []
         c_pdr   = _section("Delivery rate", "history ≈5 min at 1 Hz")
         c_loss  = _section("Recent packet loss", "rolling 10s; terminal outcomes")
         c_queue = _section("Queue occupancy by zone", "simulated model output")
         c_sinr  = _section("SINR by zone", "simulated model output")
+        c_per   = _section("Estimated PER by zone", "simulated probability")
+        c_lat   = _section("Mean delivery latency", "successful simulated deliveries")
+        c_thr   = _section("Payload goodput", "Mbps; simulated payload only")
+        c_ack   = _section("OOB command ACK ratio", "simulated control link")
 
         self._chart_pdr   = SparklineChart(c_pdr, color="#1e8e3e", unit="%",
                                            ymin=0.0, ymax=100.0)
@@ -780,15 +992,122 @@ class DashboardApp:
                                            ymin=0.0, ymax=100.0)
         self._chart_queue = MultiLineChart(c_queue, unit="%", ymin=0.0, ymax=100.0)
         self._chart_sinr  = MultiLineChart(c_sinr,  unit=" dB")
+        self._chart_per   = MultiLineChart(c_per, unit="%", ymin=0.0, ymax=100.0)
+        self._chart_latency = SparklineChart(c_lat, color="#9334e6", unit=" ms")
+        self._chart_throughput = SparklineChart(c_thr, color="#129eaf", unit=" Mbps")
+        self._chart_oob_ack = SparklineChart(
+            c_ack, color="#1a73e8", unit="%", ymin=0.0, ymax=100.0
+        )
 
     def _update_charts(self, history: Dict) -> None:
+        def scale(series, multiplier):
+            return [
+                (ts, value * multiplier if value is not None else None)
+                for ts, value in series
+            ]
+
         try:
             self._chart_pdr.update(  history.get("pdr", []))
             self._chart_loss.update( history.get("rolling_plr", []))
             self._chart_queue.update(history.get("queue_pct", {}))
             self._chart_sinr.update( history.get("sinr", {}))
+            self._chart_per.update({
+                zone: scale(series, 100.0)
+                for zone, series in history.get("per", {}).items()
+            })
+            self._chart_latency.update(history.get("mean_latency_ms", []))
+            self._chart_throughput.update(
+                scale(history.get("throughput_bps", []), 1 / 1_000_000)
+            )
+            self._chart_oob_ack.update(history.get("oob_ack_ratio", []))
         except Exception:
             pass
+
+    def _build_metrics_tab(self, parent: tk.Frame) -> None:
+        card = Card(parent, bg=BG, expand=True, pad=(16, 14))
+        card.pack(fill="both", expand=True)
+        body = card.body
+        _card_title(body, "Metric reference", "fields, formulas, units and caveats")
+
+        text_frame = tk.Frame(body, bg=SURFACE)
+        text_frame.pack(fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(
+            text_frame, orient="vertical", style="Slim.Vertical.TScrollbar"
+        )
+        scrollbar.pack(side="right", fill="y")
+        content = tk.Text(
+            text_frame, bg=SURFACE, fg=TEXT, font=font(10),
+            wrap="word", state="normal", relief="flat", borderwidth=0,
+            highlightthickness=1, highlightbackground=OUTLINE,
+            highlightcolor=BLUE, padx=14, pady=12,
+            spacing1=2, spacing3=4,
+            yscrollcommand=scrollbar.set,
+        )
+        content.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=content.yview)
+
+        content.tag_configure(
+            "intro", font=font(10), foreground=TEXT_DIM, spacing3=10
+        )
+        content.tag_configure(
+            "section", font=font(12, "bold"), foreground=BLUE,
+            spacing1=12, spacing3=6,
+        )
+        content.tag_configure(
+            "metric", font=font(11, "bold"), foreground=TEXT,
+            spacing1=12, spacing3=5,
+        )
+        content.tag_configure(
+            "label", font=font(9, "bold"), foreground=TEXT_DIM
+        )
+        content.tag_configure(
+            "body", font=font(10), foreground=TEXT, lmargin1=12,
+            spacing3=5,
+        )
+        content.tag_configure(
+            "bullet", font=font(10), foreground=TEXT, lmargin1=16,
+            lmargin2=28, spacing3=5,
+        )
+        content.tag_configure(
+            "fields", font=mono(9), foreground=BLUE
+        )
+        content.tag_configure(
+            "source", font=mono(9), foreground=TEXT_FAINT
+        )
+
+        def insert(text: str, tag: Optional[str] = None) -> None:
+            content.insert("end", text, tag)
+
+        insert(
+            "Generated from the authoritative metric registry. Each entry "
+            "shows the reported fields, calculation, units, scope and source.",
+            "intro",
+        )
+        insert("How to interpret these metrics\n", "section")
+        for rule in INTERPRETATION_RULES:
+            insert(f"-  {rule}\n", "bullet")
+
+        insert("\nMetric definitions\n", "section")
+        for metric in METRIC_DEFINITIONS:
+            insert(f"{metric.metric_id}\n", "metric")
+            insert("Reported fields  ", "label")
+            insert(f"{', '.join(metric.fields)}\n", "fields")
+            insert("Definition  ", "label")
+            insert(f"{metric.formula}\n", "body")
+            insert("Unit  ", "label")
+            insert(f"{metric.unit}\n", "body")
+            insert("Scope and caveats  ", "label")
+            insert(f"{metric.scope}\n", "body")
+            insert("Implementation  ", "label")
+            insert(f"{metric.source}\n", "source")
+
+        insert("\nReference policy\n", "section")
+        insert(REFERENCE_POLICY, "body")
+        content.bind(
+            "<MouseWheel>",
+            lambda event: content.yview_scroll(-int(event.delta / 120), "units"),
+        )
+        content.config(state="disabled")
 
     # ── Tab 4: Event log ──────────────────────────────────────────────────────
 
@@ -797,6 +1116,20 @@ class DashboardApp:
         card = Card(parent, bg=BG, expand=True, pad=(16, 14))
         card.pack(fill="both", expand=True)
         body = card.body
+
+        _card_title(body, "Packet Inspector", "latest validated TCP frame")
+        self._packet_meta = tk.Label(
+            body, text="Waiting for a validated peer frame", bg=SURFACE,
+            fg=TEXT_DIM, font=font(9), anchor="w",
+        )
+        self._packet_meta.pack(fill="x", pady=(0, 5))
+        self._packet_hex = tk.Text(
+            body, bg=SURFACE, fg=TEXT_DIM, font=mono(8), height=3,
+            wrap="word", state="disabled", relief="flat", borderwidth=0,
+            highlightthickness=0,
+        )
+        self._packet_hex.pack(fill="x", pady=(0, 8))
+        _divider(body).pack(fill="x", pady=(0, 8))
 
         flt = tk.Frame(body, bg=SURFACE)
         flt.pack(fill="x", pady=(0, 10))
@@ -841,6 +1174,27 @@ class DashboardApp:
         self._evt_txt.tag_configure("panel", foreground=_fg("purple"))
         self._evt_txt.tag_configure("mock",  foreground=_fg("orange"))
         self._evt_txt.tag_configure("dim",   foreground=TEXT_DIM)
+
+    def _update_packet_inspector(self, snapshot: Dict) -> None:
+        info = snapshot.get("packet_inspector")
+        if not info:
+            meta = "Waiting for a validated peer frame"
+            hex_preview = ""
+        else:
+            meta = (
+                f"{info.get('source', '?')}  {info.get('message_type') or 'JSON frame'}  "
+                f"{info.get('frame_bytes', 'N/A')} bytes "
+                f"(4-byte length prefix + {info.get('declared_payload_bytes', 'N/A')} payload)"
+            )
+            hex_preview = info.get("payload_hex_preview", "")
+            if info.get("preview_truncated"):
+                hex_preview += "  … [preview truncated]"
+
+        self._packet_meta.config(text=meta)
+        self._packet_hex.config(state="normal")
+        self._packet_hex.delete("1.0", "end")
+        self._packet_hex.insert("end", hex_preview)
+        self._packet_hex.config(state="disabled")
 
     def _toggle_pause(self) -> None:
         paused = not self._log_paused.get()

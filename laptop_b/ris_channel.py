@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Tuple
 
 import numpy as np
+from common import ids
+from common.codebook import DEFAULT as CODEBOOK
 
 NA = "N/A"
 
@@ -113,7 +115,7 @@ class LinkResult:
 @dataclass
 class PanelGeometry:
     """Physical geometry of a virtual RIS panel (simulation coordinates, metres)."""
-    panel_id: str
+    panel_id: int
     zone_id: str
     pos: np.ndarray     # (x, y, z) in metres
     normal: np.ndarray  # unit normal vector of the panel surface
@@ -122,7 +124,7 @@ class PanelGeometry:
 @dataclass
 class PanelState:
     """Runtime state of one virtual passive RIS panel."""
-    panel_id: str
+    panel_id: int
     zone_id: str
     codebook_index: Optional[int]   # current phase state index
     config_version: int = 0
@@ -142,9 +144,9 @@ class PanelRegistry:
     """Registry of 32 virtual passive RIS panels with geometry and state."""
 
     def __init__(self, panels: List[PanelState],
-                 geometries: Optional[Dict[str, PanelGeometry]] = None):
-        self.panels: Dict[str, PanelState] = {p.panel_id: p for p in panels}
-        self.geometries: Dict[str, PanelGeometry] = geometries or {}
+                 geometries: Optional[Dict[int, PanelGeometry]] = None):
+        self.panels: Dict[int, PanelState] = {p.panel_id: p for p in panels}
+        self.geometries: Dict[int, PanelGeometry] = geometries or {}
 
     @classmethod
     def build(cls, zone_ids: List[str], zone_panel_counts: List[int],
@@ -164,7 +166,7 @@ class PanelRegistry:
                 angles = np.linspace(0.0, 2.0 * math.pi, count, endpoint=False)
             for angle in angles:
                 n += 1
-                pid = f"P{n:02d}"
+                pid = ids.coerce_panel(n)
                 x = stadium_radius_m * math.cos(angle)
                 y = stadium_radius_m * math.sin(angle)
                 z = 30.0
@@ -190,9 +192,11 @@ class PanelRegistry:
     def pending_commands(self) -> int:
         return sum(1 for p in self.panels.values() if p.command_status in PENDING_STATES)
 
-    def apply_config(self, panel_id: str, codebook_index: int,
+    def apply_config(self, panel_id: int, codebook_index: int,
                      command_id: str, clock=time.time) -> bool:
         """Apply a new codebook configuration to a panel. Returns True if applied."""
+        panel_id = ids.coerce_panel(panel_id)
+        codebook_index = CODEBOOK.coerce_index(codebook_index)
         p = self.panels.get(panel_id)
         if p is None or p.health != "OK":
             return False
@@ -227,6 +231,7 @@ class ChannelEvaluator:
                  bs_pos: np.ndarray,
                  active_panels: List[Tuple[PanelState, PanelGeometry]],
                  codebook_angles: Optional[List[float]] = None,
+                 codebook_gain_db: Optional[float] = None,
                  is_nlos: bool = False,
                  shadow_draw: Optional[float] = None) -> LinkResult:
         """Evaluate link quality for one receiver position (SIMULATED).
@@ -237,6 +242,7 @@ class ChannelEvaluator:
         bs_pos            : 3D position of the base station (metres).
         active_panels     : List of (PanelState, PanelGeometry) in the zone.
         codebook_angles   : Per-panel steering angle offset (radians). None = bore-sight.
+        codebook_gain_db  : Candidate gain override; None derives each panel's shared-codebook gain.
         is_nlos           : Whether this zone has NLoS obstruction.
         shadow_draw       : If given, use this value for shadowing (reproducible tests).
         """
@@ -257,7 +263,17 @@ class ChannelEvaluator:
         ris_power_linear = 0.0
         if active_panels:
             for i, (panel_state, geom) in enumerate(active_panels):
-                if panel_state.codebook_index is None:
+                if panel_state.codebook_index in (None, 0):
+                    continue
+                panel_gain_db = (
+                    CODEBOOK.gain_db(
+                        panel_state.codebook_index,
+                        ids.coerce_zone(panel_state.zone_id),
+                    )
+                    if codebook_gain_db is None
+                    else codebook_gain_db
+                )
+                if panel_gain_db <= 0.0:
                     continue
                 # BS → panel
                 d_bs_ris = float(np.linalg.norm(geom.pos - bs_pos))
@@ -304,6 +320,7 @@ class ChannelEvaluator:
                     * (N ** 2)
                     * (cos_theta ** 2)
                     * array_power_factor
+                    * 10 ** (panel_gain_db / 10.0)
                 )
                 if ris_array_gain <= 0:
                     continue

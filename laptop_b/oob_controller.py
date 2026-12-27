@@ -23,6 +23,8 @@ import random
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, Dict, List, Callable
+from common import ids
+from common.codebook import DEFAULT as CODEBOOK
 
 
 # ---------------------------------------------------------------------------
@@ -42,7 +44,7 @@ class CommandStatus(str, Enum):
 class OOBCommand:
     """Control command sent from Laptop B to a simulated RIS panel endpoint."""
     cmd_id: str
-    target_panel_id: str        # e.g. "P01"
+    target_panel_id: int
     zone_id: str
     codebook_index: int         # desired configuration
     config_version: int         # version being applied
@@ -68,9 +70,10 @@ class OOBCommand:
     def to_dict(self) -> dict:
         return {
             "cmd_id": self.cmd_id,
-            "target_panel_id": self.target_panel_id,
+            "target_panel_id": ids.panel_to_label(self.target_panel_id),
             "zone_id": self.zone_id,
-            "codebook_index": self.codebook_index,
+            "codebook": CODEBOOK.index_to_label(self.codebook_index),
+            "codebook_version": CODEBOOK.version,
             "config_version": self.config_version,
             "created_ts": self.created_ts,
             "expires_ts": self.expires_ts,
@@ -131,7 +134,7 @@ class OOBController:
         # Active commands indexed by cmd_id
         self._commands: Dict[str, OOBCommand] = {}
         # Per-panel: set of active (non-terminal) cmd_ids
-        self._panel_active: Dict[str, set] = {}
+        self._panel_active: Dict[int, set] = {}
 
         # Stats counters
         self.stats = {
@@ -149,7 +152,7 @@ class OOBController:
         self.history: List[OOBCommand] = []
         self.max_history = 500
 
-    def issue_command(self, panel_id: str, zone_id: str, codebook_index: int,
+    def issue_command(self, panel_id: int, zone_id: str, codebook_index: int,
                       config_version: int, reason: str,
                       opt_id: Optional[str] = None,
                       clock: Callable[[], float] = time.time) -> Optional[OOBCommand]:
@@ -157,6 +160,8 @@ class OOBController:
 
         Returns None if the panel already has an active command (duplicate protection).
         """
+        panel_id = ids.coerce_panel(panel_id)
+        codebook_index = CODEBOOK.coerce_index(codebook_index)
         now = clock()
         p = self.params
         active = self._panel_active.get(panel_id, set())
@@ -166,7 +171,7 @@ class OOBController:
             self.stats["duplicates_rejected"] += 1
             self.log.warning(
                 "Panel %s already has %d active command(s); rejecting new cmd (duplicate protection)",
-                panel_id, active_count,
+                ids.panel_to_label(panel_id), active_count,
             )
             return None
 
@@ -184,12 +189,14 @@ class OOBController:
         self._commands[cmd.cmd_id] = cmd
         self._panel_active.setdefault(panel_id, set()).add(cmd.cmd_id)
         self.stats["commands_issued"] += 1
-        self.log.info("OOB command issued: cmd_id=%s panel=%s codebook=%d reason=%s",
-                      cmd.cmd_id, panel_id, codebook_index, reason)
+        self.log.info("OOB command issued: cmd_id=%s panel=%s codebook=%s reason=%s",
+                      cmd.cmd_id, ids.panel_to_label(panel_id),
+                      CODEBOOK.index_to_label(codebook_index), reason)
         return cmd
 
-    def can_issue_command(self, panel_id: str) -> bool:
+    def can_issue_command(self, panel_id: int) -> bool:
         """Return whether the panel has room for another non-terminal command."""
+        panel_id = ids.coerce_panel(panel_id)
         active = self._panel_active.get(panel_id, set())
         active_count = sum(
             1 for cmd_id in active if not self._commands[cmd_id].is_terminal()

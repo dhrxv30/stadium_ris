@@ -1,4 +1,4 @@
-"""common/codebook.py - single source of truth for the RIS codebook (Laptops A, B and C).
+"""Shared RIS codebook - single source of truth for Laptops A, B and C.
 
 ALL SIMULATED.  No RIS hardware, RF measurement or Sub-GHz radio is involved.  Every gain
 here is an output of a simplified model, never a measurement.  Do not describe it otherwise.
@@ -203,7 +203,7 @@ class EntrySpec:
 
 
 def default_specs(wide: bool = True) -> Tuple[EntrySpec, ...]:
-    """CB_1..CB_5 focus on Z1..Z5; CB_6..CB_10 are half-aperture beams over adjacent zone pairs."""
+    """Return all focus entries and, optionally, all adjacent-zone wide entries."""
     specs = [EntrySpec(f"focus Z{z}", (z,)) for z in range(1, NUM_ZONES + 1)]
     if wide:
         ring = [1, 5, 4, 3, 2]                       # zone order around the ring in Fig 1.1
@@ -254,6 +254,17 @@ class PanelLayout:
     def panels_of(self, zone: int) -> List[int]:
         _check_zone(zone)
         return [p for p in range(1, NUM_PANELS + 1) if self.zones[p - 1] == zone]
+
+
+def _default_panel_layout() -> PanelLayout:
+    zone_panel_counts = (7, 7, 6, 6, 6)
+    panel_zones = {}
+    panel = 1
+    for zone, count in enumerate(zone_panel_counts, start=1):
+        for _ in range(count):
+            panel_zones[panel] = zone
+            panel += 1
+    return PanelLayout.from_mapping(panel_zones)
 
 
 # ----------------------------------------------------------------- entries
@@ -313,8 +324,8 @@ class Codebook:
     def __init__(self, params: Optional[CodebookParams] = None, specs: Optional[Iterable[EntrySpec]] = None,
                  layout: Optional[PanelLayout] = None):
         self.params = params or CodebookParams()
-        self.specs = tuple(specs) if specs is not None else default_specs()
-        self.layout = layout or PanelLayout.geometric(self.params.centres)
+        self.specs = tuple(specs) if specs is not None else default_specs()[:7]
+        self.layout = layout or _default_panel_layout()
         if len({s.name for s in self.specs}) != len(self.specs):
             raise CodebookError("entry names must be unique")
         self._entries = _build_entries(self.params, self.specs)
@@ -465,11 +476,11 @@ class Codebook:
 
     def export_csv(self, path) -> None:
         with open(path, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f); w.writerow(self.HEADER); w.writerows(self.rows())
+            w = csv.writer(f, lineterminator="\n"); w.writerow(self.HEADER); w.writerows(self.rows())
 
     def export_panel_map_csv(self, path) -> None:
         with open(path, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f); w.writerow(["panel_id", "panel_label", "azimuth_deg", "zone", "zone_label"])
+            w = csv.writer(f, lineterminator="\n"); w.writerow(["panel_id", "panel_label", "azimuth_deg", "zone", "zone_label"])
             for p in range(1, NUM_PANELS + 1):
                 z = self.layout.zone_of(p)
                 w.writerow([p, f"P{p}", f"{self.layout.azimuth_of(p):.2f}", z, f"Z{z}"])

@@ -29,6 +29,7 @@ def test_label_index_round_trip():
 
 def test_labels_are_cb0_to_cbN_in_order():
     assert CB.labels == [f"CB_{i}" for i in range(len(CB))]
+    assert len(CB) == 8
     assert CB.entry(0).kind == "neutral"
 
 
@@ -306,4 +307,4 @@ def test_exports(tmp_path):
 
 def test_cli_runs_and_exports(tmp_path, capsys):
     assert cbm.main(["--export", str(tmp_path)]) == 0
-    assert "CB_10" in capsys.readouterr().out and (tmp_path / "codebook.csv").exists()
+    assert "CB_7" in capsys.readouterr().out and (tmp_path / "codebook.csv").exists()

@@ -26,7 +26,7 @@ dedupe_window: 10000
 max_clock_skew_s: 300.0
 run:
   seed: 42
-  duration_s: 30
+  duration_s: 0
   output_dir: results
   status_interval_s: 1.0
   log_level: INFO

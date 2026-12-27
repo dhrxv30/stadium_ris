@@ -41,7 +41,12 @@ def parse_args(argv=None):
     p.add_argument("--port-a", type=int, default=None, help="override telemetry port for A (default 9003)")
     p.add_argument("--port-b", type=int, default=None, help="override telemetry port for B (default 9003)")
     p.add_argument("--run-id", default=None, help="expected run ID (else adopted from first message)")
-    p.add_argument("--duration", type=float, default=None, help="auto-exit after N seconds")
+    p.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="auto-exit after N seconds (0 = run until interrupted)",
+    )
     p.add_argument("--summary-interval", type=float, default=1.0, help="refresh interval in seconds")
     p.add_argument("--mock", action="store_true", help="start in-process MOCK A and B senders (testing only)")
     p.add_argument("--verbosity", choices=["quiet", "normal", "debug"], default="normal")
@@ -59,6 +64,12 @@ def parse_args(argv=None):
 
     # Stage C5 Visualization option
     p.add_argument("--visualize", action="store_true", help="save a local 3D stadium visualization snapshot on exit")
+    p.add_argument(
+        "--headless-dashboard",
+        default=None,
+        metavar="PNG",
+        help="render the final supervisor view to a headless dashboard PNG",
+    )
 
     # Stage D2: Native dashboard – off by default (hard rule 1)
     # The core never imports the dashboard at module level (hard rule 4).
@@ -70,7 +81,13 @@ def parse_args(argv=None):
         ),
     )
 
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.duration is not None:
+        if args.duration < 0:
+            p.error("--duration must be non-negative")
+        if args.duration == 0:
+            args.duration = None
+    return args
 
 
 def build_overrides(a):
@@ -260,6 +277,13 @@ async def amain(args):
                     print("[LAPTOP C] Notice: Could not save 3D snapshot.")
             else:
                 print("[LAPTOP C] Notice: matplotlib not available, skipped 3D rendering.")
+
+        if getattr(args, "headless_dashboard", None):
+            from laptop_c.dashboard.render import render_dashboard_png
+            image_path = render_dashboard_png(
+                sup.get_view(), args.headless_dashboard
+            )
+            print(f"[LAPTOP C] Headless dashboard PNG generated at: {image_path}")
 
         # D2: close dashboard window cleanly before exiting
         if dashboard_thread is not None:

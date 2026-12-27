@@ -69,7 +69,7 @@ def _default_ris_panels(num_panels: int = 32) -> List[dict]:
     for index in range(num_panels - sum(zone_counts)):
         zone_counts[index % len(zone_counts)] += 1
     zone_angles = [np.pi / 2, 0.0, -np.pi / 2, np.pi]
-    panel_id = 0
+    panel_id = 1
     for zone_index, count in enumerate(zone_counts):
         if zone_index < len(zone_angles):
             angles = np.linspace(
@@ -85,7 +85,7 @@ def _default_ris_panels(num_panels: int = 32) -> List[dict]:
             panels.append({
                 "panel_id": panel_id,
                 "position": (round(x, 2), round(y, 2), catwalk_z),
-                "target_zones": [zone_index],
+                "target_zones": [zone_index + 1],
                 "current_phase": 0,
                 "gain_db": 0.0,
                 "active": True,

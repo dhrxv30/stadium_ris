@@ -21,6 +21,7 @@ from common.telemetry_messages import make_message as make_telemetry_message
 from common.validation import ConfigError, load_config  # noqa: E402
 from laptop_b.controller import ControllerB             # noqa: E402
 from laptop_b.mock_feedback import run_mock_a           # noqa: E402
+from laptop_b.ris_policies import RIS_POLICY_NAMES      # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -34,6 +35,16 @@ def parse_args(argv=None):
     p.add_argument("--port", type=int, help="listen port override")
     p.add_argument("--lap-c-ip", help="Laptop C reachable LAN IP override")
     p.add_argument("--seed", type=int)
+    p.add_argument(
+        "--ris-policy",
+        choices=RIS_POLICY_NAMES,
+        help="RIS operating policy (overrides config/ris.yaml)",
+    )
+    p.add_argument(
+        "--oob-loss-probability",
+        type=float,
+        help="inject simulated OOB message loss in the range 0..1",
+    )
     p.add_argument("--duration", type=float, dest="duration_s",
                    help="seconds to run (0 = until Ctrl+C)")
     p.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
@@ -125,6 +136,16 @@ async def amain(args) -> int:
     except ConfigError as exc:
         print(f"[LAPTOP B] CONFIG ERROR: {exc}", file=sys.stderr)
         return 2
+    if args.ris_policy:
+        cfg["ris"]["operating_policy"] = args.ris_policy
+    if args.oob_loss_probability is not None:
+        if not 0.0 <= args.oob_loss_probability <= 1.0:
+            print(
+                "[LAPTOP B] CONFIG ERROR: --oob-loss-probability must be within 0..1",
+                file=sys.stderr,
+            )
+            return 2
+        cfg["ris"]["oob_loss_prob"] = args.oob_loss_probability
     if args.lap_c_ip:
         cfg["network"]["laptop_c"]["host"] = args.lap_c_ip
     print("[LAPTOP B] configuration validated OK")
