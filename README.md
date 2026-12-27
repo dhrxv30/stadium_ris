@@ -242,6 +242,9 @@ Adaptive-versus-neutral results are reported as measured, not guaranteed.
 For the control-cycle diagram and an honest implemented/partial/unimplemented
 feature list, see [docs/architecture.md](docs/architecture.md) and
 [docs/implementation-status.md](docs/implementation-status.md).
+For the detailed project walkthrough, protocol specification, wire framing,
+message flows, simulator boundaries, and technical Q&A, see
+[docs/project-protocol-report.md](docs/project-protocol-report.md).
 
 ## Validation
 
