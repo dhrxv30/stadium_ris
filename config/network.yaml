@@ -7,11 +7,11 @@ laptop_a:
 laptop_b:
   host: "127.0.0.1"
   port: 9002
-  bind_host: "127.0.0.1"
+  bind_host: "0.0.0.0"
 laptop_c:
   host: "127.0.0.1"
   port: 9003
-  bind_host: "127.0.0.1"
+  bind_host: "0.0.0.0"
   telemetry_port_a: 9003
   telemetry_port_b: 9003
 max_message_bytes: 1048576

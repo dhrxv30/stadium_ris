@@ -7,51 +7,95 @@ travel over TCP on a trusted LAN.
 ## Setup
 
 Clone the repository on each machine (or use one clone when running
-everything on a single laptop). From the repository root in PowerShell:
+everything on a single laptop). For the three-laptop setup, check out the
+deployment branch:
 
 ```powershell
+git clone --branch feature/ris-control-updates https://github.com/dhrxv30/stadium_ris.git
+Set-Location stadium_ris
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 ```
 
-The same `config\network.yaml` is used by all three programs. For a LAN
-deployment, update its `laptop_a.host`, `laptop_b.host`, and `laptop_c.host`
-values to the corresponding machines' LAN IPv4 addresses. Keep the configured
-ports consistent on every machine. Laptop B listens on TCP 9002 for feedback
-and control traffic from A. Laptop C receives both A and B telemetry on TCP
-9003 by default. Allow those inbound ports through the relevant host firewalls.
+Use the same `config\network.yaml`, `config\stadium.yaml`, and `config\ris.yaml`
+on all three laptops. In `config\network.yaml`, set `laptop_a.host`,
+`laptop_b.host`, and `laptop_c.host` to the LAN IPv4 address of the matching
+laptop. Reserve those addresses in the router or otherwise keep them stable.
+Keep the ports and other settings identical in all three clones. The checked-in
+`bind_host: "0.0.0.0"` values on B and C let their listeners accept LAN
+connections; do not use `0.0.0.0` as a destination `host` address.
 
 ## Run on three laptops
 
-Run the following in separate PowerShell windows, on the indicated laptop.
-Start C first, then B, then A. Use the same updated `config\network.yaml` on
-each machine. Laptop C adopts the run ID from the first valid peer message; if
-you supply `--run-id`, use the same value for all three programs.
+Connect all three laptops to the same trusted private Wi-Fi or Ethernet
+network; guest Wi-Fi or client isolation must be disabled. On each laptop run
+`ipconfig` and note the IPv4 address for the connected adapter. Replace the
+sample addresses below with those actual addresses, then make the same edits to
+`config\network.yaml` in each clone:
+
+```yaml
+laptop_a:
+  host: "192.168.1.38" # Laptop A IPv4
+  port: 9001
+  bind_host: "0.0.0.0"
+laptop_b:
+  host: "192.168.1.39" # Laptop B IPv4
+  port: 9002
+  bind_host: "0.0.0.0"
+laptop_c:
+  host: "192.168.1.40" # Laptop C IPv4
+  port: 9003
+  bind_host: "0.0.0.0"
+  telemetry_port_a: 9003
+  telemetry_port_b: 9003
+```
+
+Allow inbound TCP port **9002 on Laptop B** and **9003 on Laptop C** in
+Windows Defender Firewall, restricted to the **Private** profile. For example,
+run the corresponding command in an elevated PowerShell on each target laptop:
+
+```powershell
+# Laptop B
+New-NetFirewallRule -DisplayName "Stadium RIS Laptop B" -Direction Inbound -Protocol TCP -LocalPort 9002 -Action Allow -Profile Private
+
+# Laptop C (run on C, not B)
+New-NetFirewallRule -DisplayName "Stadium RIS Laptop C" -Direction Inbound -Protocol TCP -LocalPort 9003 -Action Allow -Profile Private
+```
+
+Open a separate PowerShell window on each laptop, activate its `.venv`, and run
+the commands below. Start C first, then B, then A. Use the same unique run ID
+for all three processes so the supervisor groups their telemetry together.
 
 **Laptop C** (the supervisor; `--dashboard` opens the optional Tkinter GUI):
 
 ```powershell
-python -m laptop_c.main --config config\network.yaml --dashboard
+python -m laptop_c.main --config config\network.yaml --dashboard --run-id LAN_TEST_001 --duration 0
 ```
 
 **Laptop B** (listens for A's feedback and control connection):
 
 ```powershell
-python laptop_b\main.py --mode listen --duration 0 --config-dir config
+python laptop_b\main.py --mode listen --duration 0 --config-dir config --run-id LAN_TEST_001
 ```
 
-**Laptop A** (sends feedback to B and telemetry to C; replace the sample IP
-with Laptop B's LAN address):
+**Laptop A** (sends feedback to B and telemetry to C using the shared IP
+settings):
 
 ```powershell
-python laptop_a\main.py --mode networked --lap-b-ip 192.168.1.39 --duration 0
+python laptop_a\main.py --mode networked --duration 0 --run-id LAN_TEST_001
 ```
 
 In networked mode, A sends per-zone feedback to B. B sends scheduling updates
 and, when its optimizer selects a change, RIS updates back to A; A validates,
 applies, and acknowledges them. These are software-simulated channel/control
 effects carried over TCP; no physical radio or RIS hardware is involved.
+
+If a peer does not connect, first confirm the three IPv4 addresses and shared
+configuration, then from A test `Test-NetConnection <Laptop-B-IP> -Port 9002`
+and `Test-NetConnection <Laptop-C-IP> -Port 9003`; run the C-port test from B
+as well. Check the target laptop's Private firewall rule and ensure the
+listener process is already running.
 
 Press **Ctrl+C** in each window to stop. Laptop A and B read their default run
 duration from `config\network.yaml`; the default `duration_s: 0` keeps them
